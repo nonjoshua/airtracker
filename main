@@ -1,11 +1,11 @@
 -- Air Tracker (Matcha) - airstrikes, precision strikes, airdrops and their crates
 --
 -- Load it:
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/grenade-trajectory/main/airstrike_tracker.lua"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/airtracker/main/main.lua"))()
 --
 -- Change settings before loading (any CONFIG name below), e.g.:
 --   _G.AirstrikeConfig = { BlastRadius = 40, Trace = false }
---   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/grenade-trajectory/main/airstrike_tracker.lua"))()
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/airtracker/main/main.lua"))()
 --
 -- Running it again replaces the old copy. End key or the "Air Tracker" tab in Matcha's menu = kill.
 -- Insert = start / stop a precision strike trace (debug log).
