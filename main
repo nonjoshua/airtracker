@@ -1,0 +1,2638 @@
+-- Air Tracker (Matcha) - airstrikes, precision strikes, airdrops and their crates
+--
+-- Load it:
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/grenade-trajectory/main/airstrike_tracker.lua"))()
+--
+-- Change settings before loading (any CONFIG name below), e.g.:
+--   _G.AirstrikeConfig = { BlastRadius = 40, Trace = false }
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/nonjoshua/grenade-trajectory/main/airstrike_tracker.lua"))()
+--
+-- Running it again replaces the old copy. End key or the "Air Tracker" tab in Matcha's menu = kill.
+-- Insert = start / stop a precision strike trace (debug log).
+--
+-- How it knows (from the recon logs):
+--   Airstrike:
+--     1. Workspace/Debris/ToClear/AirstrikeArrow appears at the target when a strike is called   (~9.5 s before)
+--     2. Workspace/Debris/VParts/"F22 Bombing Jet" spawns ~8280 studs out, flying at the target  (~8.9 s before)
+--     3. VParts/Effect with a FallSound = a falling bomb (exact impact point from its fall)      (~2.4 s before)
+--     4. Debris/AirstrikeExplosion = the bombs went off (used to fine-tune the numbers above)
+--   Precision strike (caller holds PublicPrecisionStrike): same arrow (~10.7 s before), then an A-10
+--     ~12000 studs out (~7.2 s before) does a gun run: Debris/PrecisionExplosion hits along its heading.
+--   Airdrops: VParts/SupplyCrate falls on a parachute, lands, turns into Filter/SpawnedPiles/C1;
+--     Debris/BreakCrate = someone opened it.
+-- (Matcha can't read whether a sound is playing - SoundId/Playing come back empty - so the script
+--  watches for the sound objects / parts appearing instead, which happens at the same moment.)
+
+if type(_G.__AirstrikeTrackerStop) == "function" then pcall(_G.__AirstrikeTrackerStop) end -- old copy
+
+local CONFIG = {
+    -- what the game calls things
+    DebrisFolder     = "Debris",
+    JetFolder        = "VParts",
+    MarkerFolder     = "ToClear",
+    JetName          = "F22 Bombing Jet",
+    ArrowName        = "AirstrikeArrow",
+    PositionerName   = "AirstrikePositioner",
+    BombName         = "Effect",           -- a bomb = an Effect part with a FallSound inside
+    BombSoundName    = "FallSound",
+    ExplosionName    = "AirstrikeExplosion",
+
+    -- the strike (measured; the script fine-tunes these after each strike it sees, see LearnFromStrikes)
+    ArrowToBlast     = 9.5,    -- seconds from the arrow appearing to the explosions
+    JetToBlast       = 8.9,    -- seconds from the jet appearing to the explosions
+    JetSpawnDistance = 8280,
+    JetTravelTime    = nil,    -- (learned) target distance / jet speed: the jet's speed changes from strike to strike,
+                               -- the time it takes doesn't, so once learned the guess is speed x this time   -- studs from where the jet appears to the target (along its flight)
+    StrikeStart      = -10,    -- bombs land from this far before the target...
+    StrikeEnd        = 200,    -- ...to this far past it, along the jet's heading (logs: 3 bombs spanning 113-175 studs)
+    BombSpacing      = 85,     -- (learned) studs between bombs (for the impact markers)
+    BombTravel       = 705,    -- (learned) a bomb lands this far along the flight line from where it first appears
+    BombFallTime     = 2.43,   -- (learned) seconds from a bomb appearing to its explosion
+    FirstBombAt      = 9,      -- first bomb this far past the target
+    BombCount        = 3,
+    BlastRadius      = 30,     -- GUESS - how far from a bomb you get hurt. Raise it if you get hit outside the zone
+    Gravity          = 196.2,  -- for the falling-bomb prediction
+    JetUncertainty   = 200,    -- (learned) how far off the jet-only guess can be along the line; the zone is
+                               -- stretched by this until the bombs are falling (then it snaps to their real landing)
+    LearnFromStrikes = true,   -- after each strike, nudge the timing / distance numbers to what really happened
+    ArrowFlip        = false,  -- (learned) the arrow mesh points backwards
+
+    -- airdrops (names are a guess until we see a recon log of one: anything NEW whose name has one of these)
+    Airdrops         = true,
+    AirdropNames     = { "SupplyCrate" }, -- exact names (from the logs)
+    AirdropUseKeywords = false, -- also count anything NEW named like the keywords below
+    AirdropKeywords  = { "airdrop", "air drop", "supplydrop", "supply", "crate", "parachute", "carepackage", "care package", "lootdrop", "package" },
+    AirdropScanHz    = 10,
+    AirdropBodyName  = "Box",  -- the crate itself inside SupplyCrate (the PlacementPart keeps falling through the map)
+    AirdropFallSpeed = 19.5,   -- (learned) studs/s straight down under the parachute
+    AirdropDriftDecay = 0.21,  -- (learned) how fast its sideways drift dies out (per second; 0.21 = -19% every second)
+    AirdropDebug     = true,
+    -- the airdrop plane: name unknown yet, so any other model in VParts (or one named like a plane anywhere
+    -- in Workspace/Debris) flying fast and high counts. Its line is drawn across the map.
+    -- precision strike: an A-10 shows up in Debris/VParts, then a Missile. The missile's own flight is
+    -- extended to the ground to find where it hits.
+    Precision        = true,
+    PrecisionPlane   = "A-10",
+    PrecisionMissile = "Missile",
+    PrecisionRadius  = 20,     -- GUESS - blast radius of the missile. Change it if you get hit outside the ring
+    PrecisionDebug   = true,
+    -- precision strike (PublicPrecisionStrike): an A-10 gun run. Measured from a trace:
+    -- arrow -> first hit 10.7s, A-10 shows up (~12000 studs out, ~3500 high) -> first hit 7.2s,
+    -- ~50 hits over ~2.3s walking ~160 studs along the A-10's heading, about +-20 studs to the sides
+    PrecExplosionName = "PrecisionExplosion",
+    PrecArrowToFire  = 10.7,
+    PrecA10ToFire    = 7.2,
+    PrecFireTime     = 2.4,
+    PrecStart        = -40,    -- danger zone along the A-10's heading, from the target
+    PrecEnd          = 190,
+    PrecHalfWidth    = 35,     -- hits land ~20 to each side + their blast (GUESS)
+    PrecUnknownRadius = 190,   -- before the A-10 shows up its direction is unknown: a circle this big   -- detailed [Precision] log (positions, speeds, predicted vs real impact)
+    ColorPrecision   = Color3.fromRGB(255, 110, 40),
+    NotDropPlanes    = { "A-10", "Missile" },
+    -- new-object watcher (for planes anywhere + the crate an airdrop turns into)
+    WatchDepth       = 3,      -- folder levels under Workspace it watches
+    WatchSkip        = { "Map", "Terrain" }, -- big static folders it doesn't look inside
+    PlaneWord        = "plane", -- anything NEW with this in its name is reported and tracked as a plane
+    -- loot crates: what a landed airdrop turns into (found automatically near the landing spot)
+    LootTrack        = true,
+    LootName         = nil,    -- (learned) e.g. the crate's name
+    LootIgnore       = { "BreakCrate" }, -- the breaking-open effect (it shows up when a crate is opened)
+    LootKeywords     = { "crate", "supply", "loot", "airdrop", "chest" }, -- models named like this anywhere (outside Map) are crates
+    LootNear         = 40,     -- studs from the landing spot to count as "what it turned into"
+    LootSearchTime   = 20,     -- seconds after landing to look for it
+    ColorLoot        = Color3.fromRGB(255, 215, 80), -- seen flying fast in VParts, but they belong to the precision strike
+    PlaneKeywords    = { "plane", "cargo", "c130", "c-130", "aircraft", "dropship", "heli", "transport" },
+    PlaneMinSpeed    = 40,     -- studs/s sideways
+    PlaneMinHeight   = 80,     -- studs above you
+    PlaneLineLength  = 3000,
+    DropLineGuess    = true,   -- with only 1 crate, guess the plane's line from which way the crate drifted
+    DropPlaneSpeed   = 100,    -- studs/s (measured from crate spacing: 97-103)   -- how far ahead (and behind) its path is drawn
+    ColorPlane       = Color3.fromRGB(150, 230, 255),   -- detailed airdrop log: samples, predicted landing spot/time, and how far off it was
+    AirdropLogEvery  = 1.0,    -- seconds between airdrop log lines while it falls
+    AirdropMax       = 4,      -- most airdrops shown at once
+    AirdropForget    = 300,    -- seconds after landing that it's still shown (unless it disappears)
+    ColorAirdrop     = Color3.fromRGB(120, 200, 255),
+
+    -- strike tools: warn when someone takes out a tool whose name has this in it (PublicAirstrike, PublicPrecisionStrike...)
+    ToolWatch        = true,
+    ToolKeyword      = "Public",
+    ToolIncludeSelf  = false,  -- also when YOU equip one
+    ToolScanHz       = 4,
+    ColorTool        = Color3.fromRGB(255, 120, 200),
+
+    -- precision strike trace (debug): records everything that spawns + its path, prints [Trace] lines
+    Trace            = true,
+    TraceAuto        = true,   -- start by itself when someone holds the tool / an A-10 or missile shows up
+    TraceToolWord    = "Precision",
+    TraceKey         = 0x2D,   -- Insert = start / stop a trace by hand
+    TraceEvery       = 0.1,    -- seconds between position samples
+    TraceLength      = 25,     -- ends this long after the last new thing (once nobody holds the tool)
+    TraceMax         = 180,
+
+    -- look
+    ColorDanger      = Color3.fromRGB(255, 60, 60),
+    ColorWarn        = Color3.fromRGB(255, 200, 60),
+    ColorSafe        = Color3.fromRGB(90, 220, 120),
+    ColorEscape      = Color3.fromRGB(90, 220, 255),
+    HudY             = 0.2,    -- warning text height (fraction of the screen) - clear of the game's top bar
+    TextSize         = 20,
+    ShowPeopleInZone = true,   -- list other players standing in the strike zone
+    UnloadKey        = 0x23,   -- End = kill the script (also: "Kill script" in Matcha's menu tab)
+    ShowPanel        = true,   -- small status panel on the right side of the screen
+    PanelPos         = Vector2.new(1, 0.55), -- right edge, a bit below the middle
+    UseMatchaMenu    = true,   -- settings tab in Matcha's menu (when the executor has UI.AddTab)
+    Debug            = true,   -- print what it detects + what it learned
+}
+if type(_G.AirstrikeConfig) == "table" then for k, v in pairs(_G.AirstrikeConfig) do CONFIG[k] = v end end
+if type(_G.AirstrikeLearned) == "table" then for k, v in pairs(_G.AirstrikeLearned) do CONFIG[k] = v end end
+
+local Workspace = game:GetService("Workspace")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local function now() return os.clock() end
+local function v3(x, y, z) return Vector3.new(x, y, z) end
+local function dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end
+local function flat(v) return v3(v.X, 0, v.Z) end
+local function safe(f, ...) local ok, a, b = pcall(f, ...) if ok then return a, b end return nil end
+local function log(s) if CONFIG.Debug then print("[Airstrike] " .. s) end end
+local function fmt(v) return v and string.format("%.0f,%.0f,%.0f", v.X, v.Y, v.Z) or "?" end
+local function clamp(x, a, b) return math.max(a, math.min(b, x)) end
+
+local function myRoot()
+    local c = LocalPlayer and LocalPlayer.Character
+    local r = c and safe(function() return c:FindFirstChild("HumanoidRootPart") end)
+    return r and safe(function() return r.Position end)
+end
+local function posOf(inst)
+    local p = safe(function() return inst.Position end)
+    if p then return p end
+    for _, k in ipairs(safe(function() return inst:GetChildren() end) or {}) do
+        local kp = safe(function() return k.Position end)
+        if kp then return kp end
+    end
+    return nil
+end
+-- position of the first part anywhere inside (up to 4 levels down) - for models whose parts sit deep inside
+local function posDeep(inst, depth)
+    depth = depth or 4
+    local p = safe(function() return inst.Position end)
+    if p then return p end
+    if depth <= 0 then return nil end
+    for _, k in ipairs(safe(function() return inst:GetChildren() end) or {}) do
+        local kp = posDeep(k, depth - 1)
+        if kp then return kp end
+    end
+    return nil
+end
+
+-- ---------- drawing helpers ----------
+local drawings = {}
+local function newDrawing(kind, props)
+    local d = Drawing.new(kind)
+    for k, v in pairs(props or {}) do d[k] = v end
+    d.Visible = false
+    drawings[#drawings + 1] = d
+    return d
+end
+
+-- own projection from the camera (WorldToScreen gives junk for points far off screen -> stray lines)
+local proj = { ok = false }
+local function updateProj()
+    proj.ok = false
+    pcall(function()
+        local cam = Workspace.CurrentCamera
+        local cf, vp, fov = cam.CFrame, cam.ViewportSize, cam.FieldOfView
+        if not (cf and vp and fov and cf.RightVector) then return end
+        proj.pos, proj.look, proj.right, proj.up = cf.Position, cf.LookVector, cf.RightVector, cf.UpVector
+        proj.W, proj.H = vp.X, vp.Y
+        proj.f = (vp.Y / 2) / math.tan(math.rad(fov) / 2)
+        proj.ox, proj.oy = 0, 0
+        local c = WorldToScreen(proj.pos + proj.look * 50)
+        if c then proj.ox, proj.oy = c.X - vp.X / 2, c.Y - vp.Y / 2 end
+        local q = WorldToScreen(proj.pos + proj.look * 50 + proj.right * 8)
+        if q and math.abs(q.X - (vp.X / 2 + 8 / 50 * proj.f + proj.ox)) < 4 then proj.ok = true end
+    end)
+end
+local NEAR = 0.5
+local function toScreen(p)
+    local r = p - proj.pos
+    local z = dot(r, proj.look)
+    return proj.W / 2 + dot(r, proj.right) / z * proj.f + proj.ox, proj.H / 2 - dot(r, proj.up) / z * proj.f + proj.oy
+end
+local function clip2d(x0, y0, x1, y1)
+    local m = 40
+    local dx, dy = x1 - x0, y1 - y0
+    local t0, t1 = 0, 1
+    local p = { -dx, dx, -dy, dy }
+    local q = { x0 + m, proj.W + m - x0, y0 + m, proj.H + m - y0 }
+    for i = 1, 4 do
+        if p[i] == 0 then if q[i] < 0 then return nil end
+        else
+            local t = q[i] / p[i]
+            if p[i] < 0 then if t > t1 then return nil elseif t > t0 then t0 = t end
+            else if t < t0 then return nil elseif t < t1 then t1 = t end end
+        end
+    end
+    return x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1
+end
+-- set a Line drawing to the 3D segment a-b (hidden if not on screen)
+local function seg3(l, a, b)
+    if not proj.ok then
+        local sa, onA = WorldToScreen(a)
+        local sb, onB = WorldToScreen(b)
+        if sa and sb and onA and onB then l.From, l.To, l.Visible = sa, sb, true else l.Visible = false end
+        return
+    end
+    local da, db = dot(a - proj.pos, proj.look), dot(b - proj.pos, proj.look)
+    if da < NEAR and db < NEAR then l.Visible = false return end
+    if da < NEAR then a = a + (b - a) * ((NEAR - da) / (db - da)) end
+    if db < NEAR then b = b + (a - b) * ((NEAR - db) / (da - db)) end
+    local x0, y0 = toScreen(a)
+    local x1, y1 = toScreen(b)
+    local c0, c1, c2, c3 = clip2d(x0, y0, x1, y1)
+    if c0 then l.From, l.To, l.Visible = Vector2.new(c0, c1), Vector2.new(c2, c3), true else l.Visible = false end
+end
+local function screenPoint(p)
+    if proj.ok then
+        if dot(p - proj.pos, proj.look) < NEAR then return nil end
+        local x, y = toScreen(p)
+        return Vector2.new(x, y)
+    end
+    local s, on = WorldToScreen(p)
+    return on and s or nil
+end
+
+-- per-strike drawings (up to 3 strikes at once)
+local ARC = 12
+local function newStrikeDraw()
+    local d = { side1 = newDrawing("Line", { Thickness = 2, Transparency = 1 }), side2 = newDrawing("Line", { Thickness = 2, Transparency = 1 }),
+        cap1 = {}, cap2 = {}, bombs = {}, jet = newDrawing("Line", { Thickness = 1, Transparency = 1 }),
+        center = newDrawing("Line", { Thickness = 1, Transparency = 1 }),
+        label = newDrawing("Text", { Size = 15, Center = true, Outline = true }) }
+    for i = 1, ARC do
+        d.cap1[i] = newDrawing("Line", { Thickness = 2, Transparency = 1 })
+        d.cap2[i] = newDrawing("Line", { Thickness = 2, Transparency = 1 })
+    end
+    for i = 1, 6 do
+        d.bombs[i] = {}
+        for j = 1, 10 do d.bombs[i][j] = newDrawing("Line", { Thickness = 1, Transparency = 1 }) end
+    end
+    return d
+end
+local strikeDraw = { newStrikeDraw(), newStrikeDraw(), newStrikeDraw() }
+local hud = newDrawing("Text", { Size = CONFIG.TextSize + 4, Center = true, Outline = true })
+local hud2 = newDrawing("Text", { Size = CONFIG.TextSize - 2, Center = true, Outline = true })
+local escapeLine = newDrawing("Line", { Thickness = 3, Transparency = 1, Color = CONFIG.ColorEscape })
+local escapeHead1 = newDrawing("Line", { Thickness = 3, Transparency = 1, Color = CONFIG.ColorEscape })
+local escapeHead2 = newDrawing("Line", { Thickness = 3, Transparency = 1, Color = CONFIG.ColorEscape })
+
+local function hideStrikeDraw(d)
+    d.side1.Visible, d.side2.Visible, d.jet.Visible, d.center.Visible, d.label.Visible = false, false, false, false, false
+    for i = 1, ARC do d.cap1[i].Visible, d.cap2[i].Visible = false, false end
+    for _, b in ipairs(d.bombs) do for _, l in ipairs(b) do l.Visible = false end end
+end
+
+-- ---------- status panel (right side) ----------
+local panel = {
+    bg = newDrawing("Square", { Filled = true, Color = Color3.fromRGB(15, 15, 22), Transparency = 0.6 }),
+    title = newDrawing("Text", { Size = 15, Outline = true, Color = Color3.fromRGB(255, 140, 60) }),
+    lines = {},
+}
+for i = 1, 10 do panel.lines[i] = newDrawing("Text", { Size = 13, Outline = true, Color = Color3.fromRGB(225, 225, 230) }) end
+local stats = { seen = 0, lastBoom = nil, killRequested = false }
+local function drawPanel(rows)
+    if not CONFIG.ShowPanel then
+        panel.bg.Visible, panel.title.Visible = false, false
+        for _, l in ipairs(panel.lines) do l.Visible = false end
+        return
+    end
+    local vp = safe(function() return Workspace.CurrentCamera.ViewportSize end)
+    local W, H = vp and vp.X or 1920, vp and vp.Y or 1080
+    local w, rowH = 250, 16
+    local x0 = math.floor(W * CONFIG.PanelPos.X - w - 14)
+    local y0 = math.floor(H * CONFIG.PanelPos.Y)
+    panel.bg.Position, panel.bg.Size, panel.bg.Visible = Vector2.new(x0 - 8, y0 - 24), Vector2.new(w + 8, #rows * rowH + 30), true
+    panel.title.Text, panel.title.Position, panel.title.Visible = "Air tracker", Vector2.new(x0, y0 - 21), true
+    for i, l in ipairs(panel.lines) do
+        local r = rows[i]
+        if r then
+            l.Text, l.Color, l.Position, l.Visible = r[1], r[2] or Color3.fromRGB(225, 225, 230), Vector2.new(x0, y0 + (i - 1) * rowH), true
+        else
+            l.Visible = false
+        end
+    end
+end
+
+-- ---------- Matcha menu tab ----------
+local menu = { name = "Air Tracker", ok = false, dead = false }
+do
+    local function findLib()
+        local lib = rawget(_G, "UI")
+        if type(lib) ~= "table" then pcall(function() lib = getgenv and getgenv().UI end) end
+        if type(lib) ~= "table" and type(UI) == "table" then lib = UI end
+        if type(lib) == "table" and type(lib.AddTab) == "function" then return lib end
+        return nil
+    end
+    local function removeTab(lib)
+        if lib and lib.RemoveTab then
+            pcall(lib.RemoveTab, menu.name)
+            pcall(function() lib:RemoveTab(menu.name) end)
+        end
+    end
+    -- the switches only ever change from the tab, so their callbacks just set the setting (no syncing back)
+    local function build(tab)
+        local a = tab:Section("Airstrike tracker", "Left")
+        a:Toggle("as_panel", "Status panel", CONFIG.ShowPanel, function(v) CONFIG.ShowPanel = v end)
+        a:Toggle("as_drops", "Track airdrops", CONFIG.Airdrops, function(v) CONFIG.Airdrops = v end)
+        a:Toggle("as_loot", "Track loot crates (from airdrops)", CONFIG.LootTrack, function(v) CONFIG.LootTrack = v end)
+        a:Toggle("as_prec", "Airdrop interception notice", CONFIG.Precision, function(v) CONFIG.Precision = v end)
+        a:Toggle("as_tools", "Warn on strike tools (Public...)", CONFIG.ToolWatch, function(v) CONFIG.ToolWatch = v end)
+        a:Toggle("as_people", "Show players in the zone", CONFIG.ShowPeopleInZone, function(v) CONFIG.ShowPeopleInZone = v end)
+        a:Toggle("as_learn", "Fine-tune from each strike", CONFIG.LearnFromStrikes, function(v) CONFIG.LearnFromStrikes = v end)
+        a:Toggle("as_debug", "Debug messages", CONFIG.Debug, function(v) CONFIG.Debug = v end)
+        a:SliderInt("as_radius", "Blast radius (studs)", 5, 100, CONFIG.BlastRadius, function(v) CONFIG.BlastRadius = v end)
+        a:SliderInt("as_end", "Zone length past target", 40, 300, CONFIG.StrikeEnd, function(v) CONFIG.StrikeEnd = v end)
+        local b = tab:Section("Script", "Right")
+        b:Text(string.format("Warns ~%.0f s before bombs land", CONFIG.ArrowToBlast))
+        b:Text("Kill key: End")
+        -- runs on the next frame, outside Matcha's menu code (removing a tab from inside it doesn't stick)
+        b:Button("Kill script", function() stats.killRequested = true end)
+        local c = tab:Section("Precision trace (debug)", "Right")
+        c:Toggle("as_trace", "Trace on", CONFIG.Trace, function(v) CONFIG.Trace = v end)
+        c:Toggle("as_traceauto", "Start by itself", CONFIG.TraceAuto, function(v) CONFIG.TraceAuto = v end)
+        c:Button("Start trace now", function() stats.traceStart = true end)
+        c:Button("Stop + print summary", function() stats.traceStop = true end)
+        c:Text("Insert = start / stop")
+    end
+    function menu.start()
+        if not CONFIG.UseMatchaMenu then return end
+        local lib = findLib()
+        if not lib then return end
+        removeTab(lib) -- an old copy's tab
+        local myId = {}
+        _G.__AirstrikeTabOwner = myId
+        local ok = pcall(function()
+            lib.AddTab(menu.name, function(tab)
+                if menu.dead or _G.__AirstrikeTabOwner ~= myId then removeTab(lib) return end
+                local okB, err = pcall(build, tab)
+                if not okB and not menu.err then menu.err = true print("[Airstrike] menu tab error: " .. tostring(err)) end
+            end)
+        end)
+        if ok then menu.ok, menu.lib, menu.myId = true, lib, myId end
+    end
+    function menu.stop()
+        menu.dead = true
+        if not menu.ok then return end
+        local lib = menu.lib
+        if _G.__AirstrikeTabOwner == menu.myId then _G.__AirstrikeTabOwner = nil end
+        removeTab(lib)
+        local later = function() removeTab(lib) end
+        if task and task.delay then pcall(task.delay, 0.2, later)
+        elseif delay then pcall(delay, 0.2, later)
+        elseif spawn and wait then pcall(spawn, function() wait(0.2) later() end) end
+    end
+end
+
+-- ---------- strikes ----------
+-- strike = { target = Vector3, dir = unit flat Vector3, eta = clock time of the explosions, source = text,
+--            tArrow, tJet, jetFirst, jetLast, jetT, bombs = { {pos, t, vel} }, boom = time it went off }
+local strikes = {}
+local function newStrike(src) local s = { source = src, created = now(), bombs = {} } strikes[#strikes + 1] = s return s end
+
+-- along-track (s) and side (d, + = to the right of the flight) of a point relative to a strike
+local function strikeCoords(s, p)
+    local r = flat(p - s.target)
+    local right = v3(-s.dir.Z, 0, s.dir.X)
+    return dot(r, s.dir), dot(r, right), right
+end
+-- how far p is from the danger zone (negative = inside by that much)
+-- along-line range of the danger zone: exact once the bombs are falling or the strike came from its arrow,
+-- stretched both ways when all we know is the jet (its spawn distance varies by a couple hundred studs)
+local function zoneRange(s)
+    if s.kind == "precision" then
+        if not s.a10Dir then return 0, 0, 0 end
+        return CONFIG.PrecStart, CONFIG.PrecEnd, 0
+    end
+    local u = (s.bombLocked or s.tArrow) and 0 or CONFIG.JetUncertainty
+    return CONFIG.StrikeStart - u, CONFIG.StrikeEnd + u, u
+end
+local function zoneRadius(s)
+    if s.kind == "precision" then return s.a10Dir and CONFIG.PrecHalfWidth or CONFIG.PrecUnknownRadius end
+    return CONFIG.BlastRadius
+end
+local function zoneDist(s, p)
+    local a, d = strikeCoords(s, p)
+    local lo, hi = zoneRange(s)
+    local ca = clamp(a, lo, hi)
+    local dx, dz = a - ca, d
+    return math.sqrt(dx * dx + dz * dz) - zoneRadius(s), a, d
+end
+-- which strike tool the caller holds: the player holding a Public... tool nearest to where it was called
+local function strikeToolNear(p)
+    local best, bd = nil, 600
+    for _, pl in ipairs(safe(function() return Players:GetPlayers() end) or {}) do
+        local c = safe(function() return pl.Character end)
+        local r = c and safe(function() return c:FindFirstChild("HumanoidRootPart") end)
+        local rp = r and safe(function() return r.Position end)
+        if rp then
+            for _, k in ipairs(safe(function() return c:GetChildren() end) or {}) do
+                if safe(function() return k.ClassName end) == "Tool" then
+                    local tn = safe(function() return k.Name end) or ""
+                    if string.find(tn, CONFIG.ToolKeyword, 1, true) then
+                        local d = flat(rp - p).Magnitude
+                        if d < bd then best, bd = tn, d end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ---------- watching the game ----------
+local seen = {}           -- signature -> time (Matcha hands out new object copies: identify by name + position)
+local function sig(name, p) return name .. "@" .. string.format("%d,%d,%d", math.floor(p.X / 2), math.floor(p.Y / 2), math.floor(p.Z / 2)) end
+local jets = {}           -- active jet records: { first, firstT, last, lastT, strike }
+local bombTracks = {}     -- falling bombs: { pos, t, prevPos, prevT, strike }
+
+local function folder(...)
+    local f = Workspace
+    for _, n in ipairs({ ... }) do
+        f = f and safe(function() return f:FindFirstChild(n) end)
+    end
+    return f
+end
+
+local function arrowDir(arrow)
+    local cf = safe(function() return arrow.CFrame end)
+    local lv = cf and safe(function() return cf.LookVector end)
+    if not lv then return nil end
+    local d = flat(lv)
+    if d.Magnitude < 0.1 then return nil end
+    d = d.Unit
+    if CONFIG.ArrowFlip then d = d * -1 end
+    return d
+end
+
+local function nearestStrike(p, maxDist, kind)
+    local best, bd = nil, maxDist
+    for _, s in ipairs(strikes) do
+        if s.target and not s.boom and (s.kind or "air") == (kind or "air") then
+            local d = (flat(s.target) - flat(p)).Magnitude
+            if d < bd then best, bd = s, d end
+        end
+    end
+    return best
+end
+
+local function scanMarkers()
+    local f = folder(CONFIG.DebrisFolder, CONFIG.MarkerFolder)
+    if not f then return end
+    for _, k in ipairs(safe(function() return f:GetChildren() end) or {}) do
+        local name = safe(function() return k.Name end)
+        if name == CONFIG.ArrowName then
+            local p = posOf(k)
+            if p then
+                local key = sig(name, p)
+                if not seen[key] then
+                    seen[key] = now()
+                    local tool = strikeToolNear(p)
+                    local isPrec = (tool and string.find(tool, "Precision", 1, true))
+                        or (not tool and stats.precToolT and now() - stats.precToolT < 20)
+                    if isPrec then
+                        local s = newStrike("precision")
+                        s.kind, s.target, s.tArrow = "precision", p, now()
+                        s.dir = v3(0, 0, -1) -- placeholder until the A-10 shows its heading
+                        s.eta = now() + CONFIG.PrecArrowToFire
+                        log(string.format("PRECISION STRIKE called at %s (%s) - A-10 gun run in %.1fs, direction shows when the A-10 appears",
+                            fmt(p), tool or "precision tool seen lately", s.eta - now()))
+                    else
+                        local s = nearestStrike(p, 60) or newStrike("arrow")
+                        s.target, s.tArrow = p, now()
+                        s.dir = s.dir or arrowDir(k) or s.dir
+                        s.eta = s.eta or (now() + CONFIG.ArrowToBlast)
+                        s.arrowDir = arrowDir(k)
+                        log(string.format("strike called at %s (arrow%s) - bombs in %.1fs", fmt(p), tool and (", " .. tool) or "", s.eta - now()))
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function scanJets()
+    local f = folder(CONFIG.DebrisFolder, CONFIG.JetFolder)
+    if not f then return end
+    local t = now()
+    for _, k in ipairs(safe(function() return f:GetChildren() end) or {}) do
+        local name = safe(function() return k.Name end)
+        if name == CONFIG.JetName then
+            local p = posOf(k)
+            if p then
+                -- which jet record is this? (the one whose predicted position is closest)
+                local rec = nil
+                for _, j in ipairs(jets) do
+                    local guess = j.last + (j.vel or v3(0, 0, 0)) * (t - j.lastT)
+                    -- (or right where it was last seen: positions arrive in bursts / it can stall)
+                    if (guess - p).Magnitude < 600 or (j.last - p).Magnitude < 600 then rec = j break end
+                end
+                if not rec then
+                    rec = { first = p, firstT = t, last = p, lastT = t }
+                    jets[#jets + 1] = rec
+                    log(string.format("jet spawned at %s (%.0f studs from you)", fmt(p), myRoot() and (p - myRoot()).Magnitude or -1))
+                elseif (p - rec.last).Magnitude > 1 then
+                    local dt = t - rec.firstT
+                    if dt > 0.05 then
+                        local v = (p - rec.first) * (1 / dt)
+                        rec.vel = v
+                        local fd = flat(v)
+                        if fd.Magnitude > 50 then
+                            local dir = fd.Unit
+                            local s = rec.strike
+                            if not s then
+                                -- a strike already known from its arrow, roughly in front of this jet?
+                                for _, st in ipairs(strikes) do
+                                    if st.target and not st.jet and not st.boom and st.kind ~= "precision" then
+                                        local a, d = strikeCoords({ target = rec.first, dir = dir }, st.target)
+                                        if a > 0 and math.abs(d) < 400 then s = st break end
+                                    end
+                                end
+                                s = s or newStrike("jet")
+                                rec.strike, s.jet = s, rec
+                                s.tJet = rec.firstT
+                            end
+                            -- learn which way the arrow mesh points
+                            if s.arrowDir and dot(s.arrowDir, dir) < -0.5 and not CONFIG.ArrowFlip then
+                                CONFIG.ArrowFlip = true
+                                log("arrow mesh points backwards - flipping it from now on")
+                            end
+                            s.dir = dir
+                            s.jetSpeed = fd.Magnitude
+                            if (s.source ~= "arrow" or not s.target) and not s.bombLocked then
+                                -- target = where the jet appeared + how far it goes before the bombs hit:
+                                -- its measured speed x the learned travel time (or the usual distance until that's learned)
+                                local D = CONFIG.JetSpawnDistance
+                                if CONFIG.JetTravelTime and dt > 0.3 then D = fd.Magnitude * CONFIG.JetTravelTime end
+                                s.guessD = D
+                                s.target = v3(rec.first.X, (myRoot() and myRoot().Y - 3) or 0, rec.first.Z) + dir * D
+                                s.eta = rec.firstT + CONFIG.JetToBlast
+                            end
+                        end
+                    end
+                    rec.last, rec.lastT = p, t
+                end
+                rec.seenT = t
+            end
+        elseif name == CONFIG.BombName and safe(function() return k:FindFirstChild(CONFIG.BombSoundName) end) then
+            local p = posOf(k)
+            if p then
+                local b = nil
+                for _, e in ipairs(bombTracks) do
+                    local guess = e.pos + (e.vel or v3(0, 0, 0)) * (t - e.t)
+                    if (guess - p).Magnitude < 200 then b = e break end
+                end
+                if not b then
+                    b = { pos = p, t = t, firstT = t, firstPos = p, samples = { { t, p } } }
+                    bombTracks[#bombTracks + 1] = b
+                    b.strike = nearestStrike(p, 2500)
+                    if b.strike and not b.strike.bombT then b.strike.bombT = t log("bombs falling") end
+                    if b.strike and not b.strike.firstBomb then b.strike.firstBomb = { pos = p, t = t } end
+                elseif (p - b.pos).Magnitude > 0.5 and t - b.t > 0.03 then
+                    b.pos, b.t = p, t
+                    b.samples[#b.samples + 1] = { t, p }
+                    if #b.samples > 12 then table.remove(b.samples, 1) end
+                    -- fit the fall over all recent samples (one bursty sample gave a 2000-stud jump before)
+                    local n = #b.samples
+                    local span = b.samples[n][1] - b.samples[1][1]
+                    if n >= 3 and span >= 0.15 then
+                        local t0 = b.samples[1][1]
+                        local st, sx, sz, stt, stx, stz = 0, 0, 0, 0, 0, 0
+                        for _, smp in ipairs(b.samples) do
+                            local tt = smp[1] - t0
+                            st, sx, sz = st + tt, sx + smp[2].X, sz + smp[2].Z
+                            stt, stx, stz = stt + tt * tt, stx + tt * smp[2].X, stz + tt * smp[2].Z
+                        end
+                        local den = n * stt - st * st
+                        if den > 1e-6 then
+                            local vx, vz = (n * stx - st * sx) / den, (n * stz - st * sz) / den
+                            -- vertical: speed now from the last two well-separated samples + gravity
+                            local a = b.samples[math.max(1, n - 3)]
+                            local dtv = b.samples[n][1] - a[1]
+                            local vy = dtv > 0.05 and (b.samples[n][2].Y - a[2].Y) / dtv - CONFIG.Gravity * dtv / 2 or 0
+                            if math.sqrt(vx * vx + vz * vz) < 800 then b.vel = v3(vx, vy, vz) end
+                        end
+                    end
+                end
+                b.seenT = t
+            end
+        end
+    end
+    for i = #jets, 1, -1 do if t - (jets[i].seenT or jets[i].firstT) > 3 then table.remove(jets, i) end end
+    for i = #bombTracks, 1, -1 do if t - (bombTracks[i].seenT or bombTracks[i].firstT) > 1 then table.remove(bombTracks, i) end end
+end
+
+-- where a falling bomb lands (constant sideways speed, gravity down) at height groundY
+local function bombImpact(b, groundY)
+    if not b.vel then return nil end
+    local h = b.pos.Y - groundY
+    local vy = b.vel.Y
+    local g = CONFIG.Gravity
+    local disc = vy * vy + 2 * g * h
+    if disc < 0 then return nil end
+    local tHit = (vy + math.sqrt(disc)) / g
+    return v3(b.pos.X + b.vel.X * tHit, groundY, b.pos.Z + b.vel.Z * tHit), tHit
+end
+
+local function learn(s, booms)
+    if not CONFIG.LearnFromStrikes or #booms == 0 then return end
+    _G.AirstrikeLearned = _G.AirstrikeLearned or {}
+    local L = _G.AirstrikeLearned
+    local tB = now()
+    local function nudge(key, measured, lo, hi)
+        if measured < lo or measured > hi then return end
+        local old = CONFIG[key]
+        CONFIG[key] = old + (measured - old) * 0.5
+        L[key] = CONFIG[key]
+        log(string.format("learned %s: %.2f -> %.2f (this strike: %.2f)", key, old, CONFIG[key], measured))
+    end
+    tB = s.boomT or tB
+    if s.tArrow then nudge("ArrowToBlast", tB - s.tArrow, 4, 20) end
+    if s.jet then
+        nudge("JetToBlast", tB - s.jet.firstT, 4, 20)
+        -- distance from the jet's first sighting to the first bomb, minus where the first bomb usually lands
+        local minA = math.huge
+        for _, p in ipairs(booms) do
+            local a = dot(flat(p - s.jet.first), s.dir)
+            minA = math.min(minA, a)
+        end
+        local measured = minA - CONFIG.FirstBombAt
+        if s.jetSpeed and s.jetSpeed > 100 then
+            local tt = measured / s.jetSpeed
+            local oldTT = CONFIG.JetTravelTime
+            if tt > 2 and tt < 40 then
+                CONFIG.JetTravelTime = oldTT and (oldTT + (tt - oldTT) * 0.5) or tt
+                L.JetTravelTime = CONFIG.JetTravelTime
+            end
+            log(string.format("jet flew %.0f st/s; target was %.0f studs out = %.2fs of flight (learned %.2fs)%s",
+                s.jetSpeed, measured, tt, CONFIG.JetTravelTime or tt,
+                s.guessD and string.format(" - this strike's guess was %.0f studs off", math.abs(measured - s.guessD)) or ""))
+        end
+        if not s.tArrow then
+            -- how far off the jet-only guess was; keep the stretch a bit bigger than the worst miss seen
+            local miss = math.abs(measured - (s.guessD or CONFIG.JetSpawnDistance))
+            L.misses = L.misses or {}
+            table.insert(L.misses, miss)
+            if #L.misses > 10 then table.remove(L.misses, 1) end
+            local worst = 0
+            for _, m in ipairs(L.misses) do worst = math.max(worst, m) end
+            CONFIG.JetUncertainty = clamp(math.floor(worst + 60), 100, 800)
+            L.JetUncertainty = CONFIG.JetUncertainty
+            log(string.format("jet-only guess was %.0f studs off along the line -> zone stretch now +-%d", miss, CONFIG.JetUncertainty))
+        end
+        nudge("JetSpawnDistance", measured, 2000, 30000)
+    end
+    -- bombs: how far they travel / how long they fall from where they first appear, and their spacing
+    if s.firstBomb and s.dir then
+        local fb = s.firstBomb
+        local minA, first = math.huge, nil
+        for _, p in ipairs(booms) do
+            local a = dot(flat(p - fb.pos), s.dir)
+            if a < minA then minA, first = a, p end
+        end
+        if s.bombPred then
+            log(string.format("bomb prediction (%.0f studs on from where it appeared) landed %.0f studs from the first explosion%s", CONFIG.BombTravel,
+                flat(first - s.bombPred).Magnitude,
+                s.speedPred and string.format(" (the old speed math would have been %.0f off)", flat(first - s.speedPred).Magnitude) or ""))
+        end
+        nudge("BombTravel", minA, 200, 2000)
+        nudge("BombFallTime", (s.boomT or tB) - fb.t, 0.5, 8)
+        if #booms >= 2 then
+            local as = {}
+            for _, p in ipairs(booms) do as[#as + 1] = dot(flat(p - fb.pos), s.dir) end
+            table.sort(as)
+            local sp = (as[#as] - as[1]) / (#as - 1)
+            nudge("BombSpacing", sp, 20, 300)
+            local need = math.floor(CONFIG.FirstBombAt + (as[#as] - as[1]) + 25)
+            if need > CONFIG.StrikeEnd and need < 600 then
+                CONFIG.StrikeEnd = need L.StrikeEnd = need
+                log("zone made longer to fit all bombs: ends " .. need .. " studs past the target")
+            end
+        end
+    end
+    -- where along the line the bombs landed vs the target
+    if s.target and s.dir then
+        local lo, hi = math.huge, -math.huge
+        local worstSide = 0
+        for _, p in ipairs(booms) do
+            local a, d = strikeCoords(s, p)
+            lo, hi = math.min(lo, a), math.max(hi, a)
+            worstSide = math.max(worstSide, math.abs(d))
+        end
+        log(string.format("bombs landed %.0f..%.0f studs along the line (zone %d..%d), up to %.0f studs to the side%s",
+            lo, hi, CONFIG.StrikeStart, CONFIG.StrikeEnd, worstSide,
+            s.bombLocked and " (zone was placed from the falling bombs)" or ""))
+
+    end
+end
+
+local lastExplScan = 0
+local function scanExplosions()
+    local t = now()
+    if t - lastExplScan < 0.1 then return end
+    lastExplScan = t
+    local f = folder(CONFIG.DebrisFolder)
+    if not f then return end
+    local fresh = {}
+    for _, k in ipairs(safe(function() return f:GetChildren() end) or {}) do
+        local name = safe(function() return k.Name end)
+        if name == CONFIG.ExplosionName then
+            local p = posOf(k)
+            if p then
+                local key = sig(name, p)
+                if not seen[key] then seen[key] = t fresh[#fresh + 1] = p end
+            end
+        end
+    end
+    if #fresh == 0 then return end
+    -- explosions of a strike that just went off (they come over ~0.2 s): add them to it
+    for _, p in ipairs(fresh) do
+        local added = false
+        for _, st in ipairs(strikes) do
+            if st.boom and not st.learned and t - st.boom < 1 and st.booms and (flat(st.booms[1] - p)).Magnitude < 600 then
+                st.booms[#st.booms + 1] = p
+                added = true
+                break
+            end
+        end
+        if not added then
+            local s = nearestStrike(p, 600)
+            if s then
+                s.boom, s.booms, s.boomT = t, { p }, t
+                stats.seen, stats.lastBoom = stats.seen + 1, t
+                log(string.format("BOOM - %.1fs %s the countdown", math.abs(t - (s.eta or t)), t >= (s.eta or t) and "after" or "before"))
+            end
+        end
+    end
+end
+
+-- ---------- airdrops ----------
+local drops = {}      -- { name, pos, t, vel, firstT, landed, landT, seenT, path }
+local dropDraw = {}
+for i = 1, CONFIG.AirdropMax do
+    local d = { beam = newDrawing("Line", { Thickness = 1, Transparency = 1, Color = CONFIG.ColorAirdrop }), ring = {},
+        label = newDrawing("Text", { Size = 15, Center = true, Outline = true, Color = CONFIG.ColorAirdrop }) }
+    for j = 1, 12 do d.ring[j] = newDrawing("Line", { Thickness = 2, Transparency = 1, Color = CONFIG.ColorAirdrop }) end
+    dropDraw[i] = d
+end
+local dropNews = { text = nil, t = 0 }
+local dropSeenStart = {}   -- things already there when the script started (map crates etc.) are ignored
+local dropFirstScan = true
+local function isDropName(n)
+    for _, x in ipairs(CONFIG.AirdropNames) do if n == x then return true end end
+    if not CONFIG.AirdropUseKeywords then return false end
+    n = string.lower(n or "")
+    for _, k in ipairs(CONFIG.AirdropKeywords) do if string.find(n, k, 1, true) then return true end end
+    return false
+end
+-- which way something is, as you're looking ("ahead-left", "behind"...)
+local function bearingWord(p, me)
+    local look = proj.look and flat(proj.look) or v3(0, 0, -1)
+    look = look.Magnitude > 0.01 and look.Unit or v3(0, 0, -1)
+    local d = flat(p - me)
+    if d.Magnitude < 1 then return "here" end
+    d = d.Unit
+    local f, r = dot(d, look), dot(d, v3(-look.Z, 0, look.X))
+    local ang = math.deg(math.atan2 and math.atan2(r, f) or math.atan(r, f))
+    local words = { { 22.5, "ahead" }, { 67.5, "ahead-right" }, { 112.5, "right" }, { 157.5, "behind-right" } }
+    local a = math.abs(ang)
+    for _, w in ipairs(words) do
+        if a <= w[1] then
+            local word = w[2]
+            if ang < 0 then word = word:gsub("right", "left") end
+            return word
+        end
+    end
+    return "behind"
+end
+-- where/when a falling drop lands: its current fall speed + sideways drift, onto the ground height guess
+-- (no map data: the ground is taken as your feet height, or where earlier drops actually landed nearby)
+local dropGround = {} -- {x, z, y} of real landings
+local function groundGuess(p, me)
+    local best, bd = nil, 400
+    for _, g in ipairs(dropGround) do
+        local d = math.sqrt((g[1] - p.X) ^ 2 + (g[2] - p.Z) ^ 2)
+        if d < bd then best, bd = g[3], d end
+    end
+    if best then return best, "an earlier drop landed nearby" end
+    if me then return me.Y - 3, "your feet height" end
+    return p.Y - 50, "unknown"
+end
+-- crate drops fall at a steady speed under the parachute while their sideways drift dies out
+-- (log: 26 -> 21 -> 17 -> 14 -> 11 st/s, ~19% less every second), so the drift still to come is
+-- speed * (1 - e^(-k*t)) / k instead of speed * t
+local function predictLanding(e, me)
+    local gy, why = groundGuess(e.pos, me)
+    if e.landed or not e.vel or e.pos.Y <= gy then return nil, nil, gy, why end
+    local vy = -e.vel.Y
+    if vy < 0.5 then return nil, nil, gy, why end
+    local eta = (e.pos.Y - gy) / vy
+    local k = e.decay or CONFIG.AirdropDriftDecay
+    local hv = flat(e.vel)
+    local go = (k > 0.01) and (1 - math.exp(-k * eta)) / k or eta
+    return v3(e.pos.X + hv.X * go, gy, e.pos.Z + hv.Z * go), eta, gy, why
+end
+local function compass(v)
+    local f = flat(v)
+    if f.Magnitude < 0.5 then return "-" end
+    local a = math.deg(math.atan2 and math.atan2(f.X, -f.Z) or math.atan(f.X, -f.Z)) % 360 -- 0 = north (-Z)
+    local names = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+    return names[math.floor((a + 22.5) / 45) % 8 + 1]
+end
+local dropId = 0
+local function dlog(s) if CONFIG.AirdropDebug then print("[Airdrop] " .. s) end end
+local function childList(inst)
+    local t = {}
+    local kids = safe(function() return inst:GetChildren() end) or {}
+    for i = 1, math.min(#kids, 10) do
+        local k = kids[i]
+        t[#t + 1] = (safe(function() return k.Name end) or "?") .. "(" .. (safe(function() return k.ClassName end) or "?") .. ")"
+    end
+    if #kids > 10 then t[#t + 1] = "+" .. (#kids - 10) .. " more" end
+    return table.concat(t, ", ")
+end
+
+local lastDropScan = 0
+local function scanDrops()
+    if not CONFIG.Airdrops then return end
+    local t = now()
+    if t - lastDropScan < 1 / CONFIG.AirdropScanHz then return end
+    lastDropScan = t
+    local roots = { { Workspace, "Workspace" } }
+    local deb = folder(CONFIG.DebrisFolder)
+    if deb then roots[#roots + 1] = { deb, "Debris" } end
+    local vp = folder(CONFIG.DebrisFolder, CONFIG.JetFolder)
+    if vp then roots[#roots + 1] = { vp, "VParts" } end
+    for _, r in ipairs(roots) do
+        for _, k in ipairs(safe(function() return r[1]:GetChildren() end) or {}) do
+            local name = safe(function() return k.Name end)
+            if name and isDropName(name) and Players:FindFirstChild(name) == nil then
+                local body = safe(function() return k:FindFirstChild(CONFIG.AirdropBodyName) end)
+                local p = (body and posDeep(body)) or posDeep(k)
+                if p then
+                    if dropFirstScan then
+                        dropSeenStart[sig(name, p)] = true
+                    elseif not dropSeenStart[sig(name, p)] then
+                        -- same drop as one we already follow? (closest to where it should be by now)
+                        local rec
+                        for _, e in ipairs(drops) do
+                            if e.name == name then
+                                local guess = e.pos + (e.vel or v3(0, 0, 0)) * (t - e.t)
+                                -- (drops come straight down, so matching sideways distance survives position bursts)
+                                local side = (flat(e.pos) - flat(p)).Magnitude
+                                if (guess - p).Magnitude < 80 or side < (e.landed and 80 or 150) then rec = e break end
+                            end
+                        end
+                        local me00 = myRoot()
+                        local high = not me00 or p.Y - me00.Y > 100 -- new crates appear way up (~330 above you)
+                        -- an empty SupplyCrate (just the parachute, no Box) flying off after landing isn't a new drop
+                        if not body or (me00 and p.Y - me00.Y > 1500) then high = false end
+                        if rec and rec.landed then
+                            -- landed: keep it where it landed (the game sinks the box through the floor after)
+                            rec.seenT = t
+                            if not rec.sinkLogged and p.Y < rec.pos.Y - 10 then
+                                rec.sinkLogged = true
+                                dlog(string.format("#%d is sinking through the floor after landing (%.0f) - keeping the landing spot", rec.id, p.Y))
+                            end
+                        elseif not rec and not high then
+                            -- a low crate that isn't one we follow: ignore (bits of a landed crate falling away)
+                        elseif not rec then
+                            dropId = dropId + 1
+                            rec = { name = name, pos = p, t = t, firstT = t, path = r[2] .. "/" .. name, id = dropId,
+                                startPos = p, samples = { { 0, p } }, preds = {}, lastLog = t }
+                            drops[#drops + 1] = rec
+                            local me0 = myRoot()
+                            dlog(string.format("#%d NEW %s (%s) at %s - %.0f studs above you, %.0f studs away sideways",
+                                dropId, rec.path, safe(function() return k.ClassName end) or "?", fmt(p),
+                                me0 and (p.Y - me0.Y) or 0, me0 and flat(p - me0).Magnitude or 0))
+                            dlog(string.format("#%d   size %s   parts: %s", dropId, fmt(safe(function() return k.Size end)), childList(k)))
+                            local me = myRoot()
+                            local txt = string.format("AIRDROP spotted: %s, %d studs %s", name, me and math.floor((p - me).Magnitude) or 0,
+                                me and bearingWord(p, me) or "")
+                            dropNews.text, dropNews.t = txt, t
+                            log(txt .. " at " .. fmt(p) .. " (" .. rec.path .. ")")
+                        elseif t - rec.t > 0.05 then
+                            local v = (p - rec.pos) * (1 / (t - rec.t))
+                            local rawDown = -v.Y
+                            local age = t - rec.firstT
+                            -- velocity ~0 after falling = it landed; a sudden drop way faster than the parachute
+                            -- (> 35 st/s) = it just went through the floor, so it landed where it was a moment ago
+                            -- (positions arrive in bursts, so one still or one fast sample means nothing:
+                            --  still = no movement for 0.3 s, through = 2 fast samples in a row)
+                            if rawDown < 3 and flat(v).Magnitude < 3 then
+                                rec.stopSince = rec.stopSince or rec.t
+                                rec.stopPos = rec.stopPos or rec.pos
+                            else
+                                rec.stopSince, rec.stopPos = nil, nil
+                            end
+                            if rawDown > 35 then
+                                rec.fastN = (rec.fastN or 0) + 1
+                                if rec.fastN == 1 then rec.fastFrom = rec.pos end
+                            else
+                                rec.fastN = 0
+                            end
+                            local stopNow = age > 2 and rec.stopSince and t - rec.stopSince >= 0.3
+                            local through = age > 2 and (rec.fastN or 0) >= 2
+                            if (stopNow or through) and not rec.landed then
+                                local landP = stopNow and (rec.stopPos or p) or (rec.fastFrom or rec.pos)
+                                rec.pos, rec.t = landP, t
+                                rec.vel = v3(0, 0, 0)
+                                rec.stillPos, rec.stillT = landP, stopNow and rec.stopSince or t
+                                rec.landedBy = stopNow and "speed hit 0" or "started dropping through the floor"
+                            end
+                            rec.lastDown = rawDown
+                            if not rec.earlyDir and age >= 0.8 then
+                                local d0 = flat(p - rec.startPos)
+                                if d0.Magnitude > 6 then rec.earlyDir = d0.Unit end
+                            end
+                            if not rec.landedBy then
+                                rec.vel = rec.vel and (rec.vel + (v - rec.vel) * 0.5) or v
+                                rec.pos, rec.t = p, t
+                                rec.samples[#rec.samples + 1] = { t - rec.firstT, p }
+                                if (p - (rec.stillPos or p)).Magnitude > 0.15 or not rec.stillPos then rec.stillPos, rec.stillT = p, t end
+                            end
+                            local moving = t - (rec.stillT or t) < 0.25 -- velocity 0 = landed
+                            if rec.landedBy then moving = false end
+                            -- how fast the sideways drift is dying out (from its speed now vs ~1 s ago)
+                            local hs = flat(rec.vel).Magnitude
+                            if rec.hsT and t - rec.hsT >= 1 then
+                                if rec.hs > 2 and hs > 1 and hs < rec.hs then
+                                    local kk = math.log(rec.hs / hs) / (t - rec.hsT)
+                                    rec.decay = rec.decay and (rec.decay + (kk - rec.decay) * 0.4) or kk
+                                end
+                                rec.hs, rec.hsT = hs, t
+                            elseif not rec.hsT then
+                                rec.hs, rec.hsT = hs, t
+                            end
+                            if not moving then rec.vel = v3(0, 0, 0) end
+                            -- every AirdropLogEvery while falling: where it is, how it moves, where it'll land
+                            if moving and t - rec.lastLog >= CONFIG.AirdropLogEvery then
+                                rec.lastLog = t
+                                local me1 = myRoot()
+                                local land, eta, gy, why = predictLanding(rec, me1)
+                                local hv = flat(rec.vel)
+                                if land then rec.preds[#rec.preds + 1] = { age = t - rec.firstT, pos = land, at = t + eta } end
+                                dlog(string.format("#%d t=%.1fs pos %s  %.0f up  falling %.1f st/s, drifting %.1f st/s %s -> %s",
+                                    rec.id, t - rec.firstT, fmt(p), p.Y - gy, -rec.vel.Y, hv.Magnitude, compass(hv),
+                                    land and string.format("lands at %s in %.1fs (%.0f studs from you, ground = %s)", fmt(land), eta,
+                                        me1 and flat(land - me1).Magnitude or 0, why) or "not falling"))
+                            end
+                            if not moving and not rec.landed and t - rec.firstT > 1 then
+                                rec.landed, rec.landT = true, t
+                                local landP = rec.stillPos or p
+                                log(string.format("airdrop %s landed at %s", name, fmt(landP)))
+                                if dropNews.onLand then pcall(dropNews.onLand, landP, rec.id) end
+                                dropGround[#dropGround + 1] = { landP.X, landP.Z, landP.Y }
+                                -- the report: fall time, speeds, drift, and how good the predictions were
+                                local fallT = (rec.stillT or t) - rec.firstT
+                                local drop = rec.startPos.Y - landP.Y
+                                local drift = flat(landP - rec.startPos)
+                                dlog(string.format("#%d LANDED (%s)", rec.id, rec.landedBy or "stopped moving"))
+                                dlog(string.format("#%d LANDED at %s after %.1fs: fell %.0f studs (avg %.1f st/s), drifted %.0f studs %s (avg %.1f st/s)",
+                                    rec.id, fmt(landP), fallT, drop, drop / math.max(fallT, 0.1), drift.Magnitude, compass(drift),
+                                    drift.Magnitude / math.max(fallT, 0.1)))
+                                -- fall speed over time (shows if a parachute opens / it speeds up)
+                                local prof, lastS = {}, rec.samples[1]
+                                for _, smp in ipairs(rec.samples) do
+                                    if smp[1] - lastS[1] >= 3 then
+                                        prof[#prof + 1] = string.format("%.0f-%.0fs: %.1f", lastS[1], smp[1], (lastS[2].Y - smp[2].Y) / (smp[1] - lastS[1]))
+                                        lastS = smp
+                                    end
+                                end
+                                if #prof > 0 then dlog(string.format("#%d   fall speed (st/s) by time: %s", rec.id, table.concat(prof, "  "))) end
+                                -- learn the steady fall speed (middle of the fall) and drift decay for the next drops
+                                if CONFIG.LearnFromStrikes and fallT > 4 then
+                                    local a, b
+                                    for _, smp in ipairs(rec.samples) do
+                                        if not a and smp[1] >= fallT * 0.25 then a = smp end
+                                        if smp[1] <= fallT * 0.75 then b = smp end
+                                    end
+                                    if a and b and b[1] - a[1] > 1 then
+                                        local fs = (a[2].Y - b[2].Y) / (b[1] - a[1])
+                                        if fs > 2 and fs < 200 then CONFIG.AirdropFallSpeed = CONFIG.AirdropFallSpeed + (fs - CONFIG.AirdropFallSpeed) * 0.5 end
+                                    end
+                                    if rec.decay and rec.decay > 0.02 and rec.decay < 2 then
+                                        CONFIG.AirdropDriftDecay = CONFIG.AirdropDriftDecay + (rec.decay - CONFIG.AirdropDriftDecay) * 0.5
+                                    end
+                                    _G.AirstrikeLearned = _G.AirstrikeLearned or {}
+                                    _G.AirstrikeLearned.AirdropFallSpeed, _G.AirstrikeLearned.AirdropDriftDecay = CONFIG.AirdropFallSpeed, CONFIG.AirdropDriftDecay
+                                    dlog(string.format("#%d   learned: fall %.1f st/s, drift dies out %.0f%%/s", rec.id, CONFIG.AirdropFallSpeed,
+                                        (1 - math.exp(-CONFIG.AirdropDriftDecay)) * 100))
+                                end
+                                if #rec.preds > 0 then
+                                    local parts = {}
+                                    for _, pr in ipairs(rec.preds) do
+                                        if #parts < 12 then
+                                            parts[#parts + 1] = string.format("t=%.0fs: %.0f studs / %+.1fs", pr.age,
+                                                flat(pr.pos - landP).Magnitude, (rec.stillT or t) - pr.at)
+                                        end
+                                    end
+                                    dlog(string.format("#%d   predictions were off by (distance / time): %s", rec.id, table.concat(parts, "  ")))
+                                end
+                            elseif moving then
+                                rec.landed = false
+                            end
+                        end
+                        rec.seenT = t
+                    end
+                end
+            end
+        end
+    end
+    dropFirstScan = false
+    for i = #drops, 1, -1 do
+        local e = drops[i]
+        if t - (e.seenT or e.firstT) > 3 or (e.landT and t - e.landT > CONFIG.AirdropForget) then
+            if t - (e.seenT or e.firstT) > 3 then
+                log("airdrop " .. e.name .. " is gone (picked up / despawned)")
+                dlog(string.format("#%d gone %.0fs after it appeared%s", e.id or 0, t - e.firstT,
+                    e.landT and string.format(" (%.0fs after landing)", t - e.landT) or " (never landed - picked up mid-air or despawned)"))
+            end
+            table.remove(drops, i)
+        end
+    end
+end
+
+local function drawDrops(me)
+    local t = now()
+    -- nearest first
+    if me then table.sort(drops, function(a, b) return (a.pos - me).Magnitude < (b.pos - me).Magnitude end) end
+    for i, d in ipairs(dropDraw) do
+        local e = CONFIG.Airdrops and drops[i]
+        if e and e.landed and CONFIG.LootTrack then e = nil end -- landed: shown as a CRATE instead
+        if not e then
+            d.beam.Visible, d.label.Visible = false, false
+            for _, l in ipairs(d.ring) do l.Visible = false end
+        else
+            -- where it comes down: falling straight-ish at its current speed onto your height (no map data)
+            local land, eta, groundY = predictLanding(e, me)
+            land = land or e.pos
+            local ground = v3(land.X, e.landed and e.pos.Y or groundY, land.Z)
+            seg3(d.beam, e.pos, ground + v3(0, 0.3, 0))
+            for j, l in ipairs(d.ring) do
+                local a1, a2 = (j - 1) / 12 * math.pi * 2, j / 12 * math.pi * 2
+                seg3(l, ground + v3(math.cos(a1) * 5, 0.3, math.sin(a1) * 5), ground + v3(math.cos(a2) * 5, 0.3, math.sin(a2) * 5))
+            end
+            local sp = screenPoint(e.pos + v3(0, 4, 0))
+            if sp then
+                local dist = me and math.floor((e.pos - me).Magnitude) or 0
+                d.label.Text = e.landed and string.format("AIRDROP  %d studs", dist)
+                    or (eta and string.format("AIRDROP  %d studs  lands in ~%.0fs", dist, eta) or string.format("AIRDROP  %d studs  falling", dist))
+                d.label.Position, d.label.Visible = sp, true
+            else
+                d.label.Visible = false
+            end
+        end
+    end
+end
+
+-- ---------- new-object watcher ----------
+-- Remembers which children every watched folder has (by name+class) and, when a folder's child count
+-- changes, reports the new ones. Cheap: only changed folders are looked through.
+local watch = { folders = {}, newThings = {}, lastT = 0, started = false, planePaths = {} }
+local function skipName(n) for _, x in ipairs(CONFIG.WatchSkip) do if n == x then return true end end return false end
+local function keyOf(k) return (safe(function() return k.Name end) or "?") .. "|" .. (safe(function() return k.ClassName end) or "?") end
+local function resolvePath(path)
+    local inst = nil
+    for part in string.gmatch(path, "[^/]+") do
+        if not inst then inst = (part == "Workspace") and Workspace or nil
+        else inst = safe(function() return inst:FindFirstChild(part) end) end
+        if not inst then return nil end
+    end
+    return inst
+end
+local function watchFolder(inst, path, depth, report)
+    local kids = safe(function() return inst:GetChildren() end)
+    if not kids then return end
+    local f = watch.folders[path]
+    if f and f.n == #kids then
+        -- unchanged; still look one level down in its sub-folders
+        if depth < CONFIG.WatchDepth then
+            for _, k in ipairs(kids) do
+                local cls = safe(function() return k.ClassName end)
+                if cls == "Folder" or cls == "Model" then
+                    local n = safe(function() return k.Name end) or "?"
+                    if not skipName(n) and not Players:FindFirstChild(n) then watchFolder(k, path .. "/" .. n, depth + 1, report) end
+                end
+            end
+        end
+        return
+    end
+    local counts = {}
+    for _, k in ipairs(kids) do local kk = keyOf(k) counts[kk] = (counts[kk] or 0) + 1 end
+    if f and report then
+        -- (same-named siblings can't be told apart, so every child with a grown name is reported;
+        --  whoever uses the list tells them apart by position)
+        local seenNew = {}
+        for _, k in ipairs(kids) do
+            local kk = keyOf(k)
+            seenNew[kk] = (seenNew[kk] or 0)
+            if (counts[kk] or 0) > (f.counts[kk] or 0) and seenNew[kk] < 20 then
+                seenNew[kk] = seenNew[kk] + 1
+                local n = safe(function() return k.Name end) or "?"
+                watch.newThings[#watch.newThings + 1] = { inst = k, name = n, path = path .. "/" .. n,
+                    cls = safe(function() return k.ClassName end) or "?", t = now() }
+            end
+        end
+    end
+    watch.folders[path] = { n = #kids, counts = counts }
+    if depth < CONFIG.WatchDepth then
+        for _, k in ipairs(kids) do
+            local cls = safe(function() return k.ClassName end)
+            if cls == "Folder" or cls == "Model" then
+                local n = safe(function() return k.Name end) or "?"
+                if not skipName(n) and not Players:FindFirstChild(n) then watchFolder(k, path .. "/" .. n, depth + 1, report and f ~= nil) end
+            end
+        end
+    end
+end
+local function stepWatch()
+    local t = now()
+    if t - watch.lastT < 0.25 then return end
+    watch.lastT = t
+    watch.newThings = {}
+    pcall(watchFolder, Workspace, "Workspace", 1, watch.started)
+    local cam = Workspace.CurrentCamera
+    if cam then pcall(watchFolder, cam, "Camera", 2, watch.started) end
+    watch.started = true
+end
+
+-- ---------- loot crates (what a landed airdrop turns into) ----------
+local loot = { searches = {}, crates = {}, opened = {}, lastScan = 0 }
+local lootDraw = {}
+for i = 1, 10 do
+    lootDraw[i] = { label = newDrawing("Text", { Size = 15, Center = true, Outline = true, Color = CONFIG.ColorLoot }), ring = {} }
+    for j = 1, 10 do lootDraw[i].ring[j] = newDrawing("Line", { Thickness = 2, Transparency = 1, Color = CONFIG.ColorLoot }) end
+end
+local function lootStartSearch(landPos, id)
+    if not CONFIG.LootTrack then return end
+    loot.searches[#loot.searches + 1] = { pos = landPos, t0 = now(), id = id }
+    -- the landed SupplyCrate itself is the crate (it stays in Debris/VParts until it's opened)
+    loot.crates[#loot.crates + 1] = { name = "SupplyCrate", folder = "Workspace/" .. CONFIG.DebrisFolder .. "/" .. CONFIG.JetFolder,
+        pos = landPos, since = now(), why = "airdrop landed", flatMatch = true, id = id }
+    log(string.format("CRATE SupplyCrate (airdrop #%d landed) at %s", id or 0, fmt(landPos)))
+end
+dropNews.onLand = lootStartSearch
+-- Every crate model on the map (outside the Map folder) gets tracked: ones that were already there when the
+-- script started, new ones (from the watcher), and whatever a landed airdrop turns into. Each refresh checks
+-- it's still there; when it's gone it was opened / destroyed.
+local function lootIgnored(n) for _, x in ipairs(CONFIG.LootIgnore) do if n == x then return true end end return false end
+local function lootNameMatch(n, path)
+    if lootIgnored(n) then return false end
+    if path and string.find(path, "/" .. CONFIG.JetFolder .. "/", 1, true) then return false end -- falling airdrops
+    if CONFIG.LootName and n == CONFIG.LootName then return true end
+    local l = string.lower(n)
+    if string.find(l, CONFIG.PlaneWord, 1, true) then return false end
+    for _, k in ipairs(CONFIG.LootKeywords) do if string.find(l, k, 1, true) then return true end end
+    return false
+end
+local function lootAdd(inst, name, path, why)
+    local cls = safe(function() return inst.ClassName end) or "?"
+    if cls ~= "Model" and cls ~= "Part" and cls ~= "MeshPart" and cls ~= "UnionOperation" then return end
+    local p = posOf(inst)
+    if not p then return end
+    local me0 = myRoot()
+    if me0 and p.Y - me0.Y > 150 then return end -- up in the air: not a crate on the ground
+    for _, c in ipairs(loot.crates) do if c.name == name and (c.pos - p).Magnitude < 3 then return end end
+    local folderPath = path:match("^(.*)/[^/]+$") or "Workspace"
+    loot.crates[#loot.crates + 1] = { name = name, folder = folderPath, pos = p, since = now(), why = why }
+    if why ~= "already there" then
+        local me = myRoot()
+        log(string.format("CRATE %s (%s) at %s - %d studs %s", name, why, fmt(p), me and math.floor((p - me).Magnitude) or 0, me and bearingWord(p, me) or ""))
+    end
+end
+local function lootInitialScan(inst, path, depth)
+    for _, k in ipairs(safe(function() return inst:GetChildren() end) or {}) do
+        local n = safe(function() return k.Name end) or "?"
+        local kp = path .. "/" .. n
+        if not skipName(n) and not Players:FindFirstChild(n) then
+            if lootNameMatch(n, kp) then
+                lootAdd(k, n, kp, "already there")
+            elseif depth < CONFIG.WatchDepth then
+                local cls = safe(function() return k.ClassName end)
+                if cls == "Folder" or cls == "Model" then lootInitialScan(k, kp, depth + 1) end
+            end
+        end
+    end
+end
+local function stepLoot()
+    if not CONFIG.LootTrack then return end
+    local t = now()
+    if not loot.initDone then
+        loot.initDone = true
+        pcall(lootInitialScan, Workspace, "Workspace", 1)
+        log(string.format("%d crate(s) already on the map", #loot.crates))
+    end
+    for _, th in ipairs(watch.newThings) do
+        if not th.lootDone then
+            th.lootDone = true
+            -- 1) whatever shows up near where an airdrop just landed = what it turned into
+            local p = posOf(th.inst)
+            for i = #loot.searches, 1, -1 do
+                local srch = loot.searches[i]
+                if p and flat(p - srch.pos).Magnitude <= CONFIG.LootNear and th.name ~= "SupplyCrate" then
+                    dlog(string.format("#%d turned into %s (%s) at %s, %.0f studs from where it landed   parts: %s", srch.id or 0, th.path, th.cls,
+                        fmt(p), flat(p - srch.pos).Magnitude, childList(th.inst)))
+                    if not CONFIG.LootName then
+                        CONFIG.LootName = th.name
+                        _G.AirstrikeLearned = _G.AirstrikeLearned or {}
+                        _G.AirstrikeLearned.LootName = th.name
+                    end
+                    lootAdd(th.inst, th.name, th.path, "from the airdrop")
+                    table.remove(loot.searches, i)
+                end
+            end
+            -- 2) any new crate-looking model anywhere
+            if lootNameMatch(th.name, th.path) then lootAdd(th.inst, th.name, th.path, "new") end
+            -- 3) the break-open effect: the crate right there was just opened
+            if lootIgnored(th.name) and p then
+                local me = myRoot()
+                for i = #loot.crates, 1, -1 do
+                    local c = loot.crates[i]
+                    if flat(c.pos - p).Magnitude < 15 then
+                        log(string.format("CRATE OPENED: %s at %s (%d studs %s) - broken open after %ds", c.name, fmt(c.pos),
+                            me and math.floor((c.pos - me).Magnitude) or 0, me and bearingWord(c.pos, me) or "", math.floor(t - c.since)))
+                        loot.opened[#loot.opened + 1] = { pos = c.pos, name = c.name, t = t }
+                        table.remove(loot.crates, i)
+                    end
+                end
+            end
+        end
+    end
+    for i = #loot.searches, 1, -1 do
+        if t - loot.searches[i].t0 > CONFIG.LootSearchTime then
+            dlog(string.format("#%d: nothing new showed up within %d studs of where it landed", loot.searches[i].id or 0, CONFIG.LootNear))
+            table.remove(loot.searches, i)
+        end
+    end
+    -- 3) still there? (one look per folder, matched by name + position)
+    if t - loot.lastScan > 0.5 then
+        loot.lastScan = t
+        local byFolder = {}
+        for _, c in ipairs(loot.crates) do byFolder[c.folder] = true end
+        local present = {}
+        for fp in pairs(byFolder) do
+            local f = resolvePath(fp)
+            local list = {}
+            for _, k in ipairs(f and safe(function() return f:GetChildren() end) or {}) do
+                local n = safe(function() return k.Name end)
+                if n then
+                    local p = posDeep(k)
+                    if p then list[#list + 1] = { n, p } end
+                end
+            end
+            present[fp] = list
+        end
+        local me = myRoot()
+        for i = #loot.crates, 1, -1 do
+            local c = loot.crates[i]
+            local still = false
+            for _, e in ipairs(present[c.folder] or {}) do
+                if e[1] == c.name then
+                    if c.flatMatch then
+                        -- (its parts sink through the floor after landing: match sideways only, keep the landing spot)
+                        if flat(e[2] - c.pos).Magnitude < 15 then still = true break end
+                    elseif (e[2] - c.pos).Magnitude < 6 then still = true c.pos = e[2] break end
+                end
+            end
+            if not still then
+                c.missN = (c.missN or 0) + 1
+                -- gone two looks in a row (not just a hiccup); an airdrop crate gets 2.5 s more in case it's
+                -- being swapped for a different crate model (then it's not "opened")
+                local swapped = false
+                if c.flatMatch then
+                    for _, o in ipairs(loot.crates) do
+                        if o ~= c and not o.flatMatch and flat(o.pos - c.pos).Magnitude < CONFIG.LootNear and math.abs(o.since - c.since) < 30 then swapped = o end
+                    end
+                end
+                if swapped then
+                    log(string.format("airdrop crate turned into %s (not opened)", swapped.name))
+                    table.remove(loot.crates, i)
+                elseif c.missN >= (c.flatMatch and 6 or 2) then
+                    log(string.format("CRATE OPENED: %s at %s (%d studs %s) - it was there %ds", c.name, fmt(c.pos),
+                        me and math.floor((c.pos - me).Magnitude) or 0, me and bearingWord(c.pos, me) or "", math.floor(t - c.since)))
+                    loot.opened[#loot.opened + 1] = { pos = c.pos, name = c.name, t = t }
+                    table.remove(loot.crates, i)
+                end
+            else
+                c.missN = 0
+            end
+        end
+        for i = #loot.opened, 1, -1 do if t - loot.opened[i].t > 30 then table.remove(loot.opened, i) end end
+    end
+end
+local function drawLoot(me)
+    if me then table.sort(loot.crates, function(a, b) return (a.pos - me).Magnitude < (b.pos - me).Magnitude end) end
+    local shown = {}
+    for _, c in ipairs(loot.crates) do shown[#shown + 1] = { c = c } end
+    for _, o in ipairs(loot.opened) do if now() - o.t < 6 then shown[#shown + 1] = { c = o, opened = true } end end
+    for i, d in ipairs(lootDraw) do
+        local e = CONFIG.LootTrack and shown[i]
+        if e then
+            local c = e.c
+            local col = e.opened and CONFIG.ColorDanger or CONFIG.ColorLoot
+            for j, l in ipairs(d.ring) do
+                local a1, a2 = (j - 1) / #d.ring * math.pi * 2, j / #d.ring * math.pi * 2
+                l.Color = col
+                seg3(l, c.pos + v3(math.cos(a1) * 4, -1, math.sin(a1) * 4), c.pos + v3(math.cos(a2) * 4, -1, math.sin(a2) * 4))
+            end
+            local sp = screenPoint(c.pos + v3(0, 4, 0))
+            if sp then
+                local dist = me and math.floor((c.pos - me).Magnitude) or 0
+                d.label.Text = e.opened and string.format("CRATE OPENED  %d studs", dist) or string.format("CRATE  %d studs", dist)
+                d.label.Color, d.label.Position, d.label.Visible = col, sp, true
+            else
+                d.label.Visible = false
+            end
+        else
+            d.label.Visible = false
+            for _, l in ipairs(d.ring) do l.Visible = false end
+        end
+    end
+end
+
+-- ---------- the airdrop plane's path ----------
+local planes = {}   -- { name, path, first, firstT, pos, t, vel, seenT, logged }
+local planeDraw = {}
+for i = 1, 2 do
+    planeDraw[i] = {
+        ahead = newDrawing("Line", { Thickness = 2, Transparency = 1, Color = CONFIG.ColorPlane }),
+        behind = newDrawing("Line", { Thickness = 1, Transparency = 0.6, Color = CONFIG.ColorPlane }),
+        ground = newDrawing("Line", { Thickness = 1, Transparency = 1, Color = CONFIG.ColorPlane }),
+        drop = newDrawing("Line", { Thickness = 1, Transparency = 1, Color = CONFIG.ColorAirdrop }),
+        label = newDrawing("Text", { Size = 15, Center = true, Outline = true, Color = CONFIG.ColorPlane }),
+    }
+end
+local function isPlaneName(n)
+    n = string.lower(n or "")
+    for _, k in ipairs(CONFIG.PlaneKeywords) do if string.find(n, k, 1, true) then return true end end
+    return false
+end
+local lastPlaneScan = 0
+local planeStart = {}  -- names already in Workspace / Debris when the script started
+local planeWatchPaths = watch.planePaths -- path -> time: things named "plane" found by the watcher (+ missile targets)
+local planeCandLogged = {}
+local function scanPlanes()
+    if not CONFIG.Airdrops then return end
+    local t = now()
+    if t - lastPlaneScan < 0.1 then return end
+    lastPlaneScan = t
+    local cands = {}
+    local vp = folder(CONFIG.DebrisFolder, CONFIG.JetFolder)
+    for _, k in ipairs(vp and safe(function() return vp:GetChildren() end) or {}) do
+        local n = safe(function() return k.Name end)
+        local skip = false
+        for _, x in ipairs(CONFIG.NotDropPlanes) do if n == x then skip = true end end
+        if n and not skip and n ~= CONFIG.JetName and not isDropName(n) and n ~= CONFIG.BombName and safe(function() return k.ClassName end) == "Model" then
+            cands[#cands + 1] = { k, n, "VParts/" .. n }
+        end
+    end
+    -- Workspace / Debris: anything named like a plane, plus ANY model that showed up after the script started
+    -- (the plane's real name isn't known yet - whatever flies fast and high gets reported with its name)
+    for _, r in ipairs({ { Workspace, "Workspace" }, { folder(CONFIG.DebrisFolder), "Debris" } }) do
+        local known = planeStart[r[2]]
+        local first = known == nil
+        if first then known = {} planeStart[r[2]] = known end
+        for _, k in ipairs(r[1] and safe(function() return r[1]:GetChildren() end) or {}) do
+            local n = safe(function() return k.Name end)
+            if n and not Players:FindFirstChild(n) and n ~= CONFIG.JetFolder and n ~= CONFIG.MarkerFolder and n ~= CONFIG.DebrisFolder then
+                if first then
+                    known[n] = true
+                elseif isPlaneName(n) or (not known[n] and not isDropName(n) and n ~= CONFIG.ExplosionName
+                    and not lootNameMatch(n) and not lootIgnored(n)
+                    and safe(function() return k.ClassName end) == "Model") then
+                    cands[#cands + 1] = { k, n, r[2] .. "/" .. n }
+                end
+            end
+        end
+    end
+    -- anything NEW with "plane" in its name, anywhere the watcher looks (kept by path so it can be found again)
+    for _, th in ipairs(watch.newThings) do
+        if not th.planeDone and string.find(string.lower(th.name), CONFIG.PlaneWord, 1, true) then
+            th.planeDone = true
+            planeWatchPaths[th.path] = t
+            log(string.format("NEW %s (%s) - tracking it as a plane", th.path, th.cls))
+            dlog("plane " .. th.path .. " parts: " .. childList(th.inst))
+        end
+    end
+    for path, t0 in pairs(planeWatchPaths) do
+        local inst = resolvePath(path)
+        if inst then
+            cands[#cands + 1] = { inst, path:match("[^/]+$"), path, named = true }
+        elseif t - t0 > 2 then
+            planeWatchPaths[path] = nil
+        end
+    end
+    local me = myRoot()
+    for _, c in ipairs(cands) do
+        local p = posOf(c[1])
+        if p then
+            local rec
+            for _, e in ipairs(planes) do
+                if e.name == c[2] then
+                    local guess = e.pos + (e.vel or v3(0, 0, 0)) * (t - e.t)
+                    if (guess - p).Magnitude < 400 or (e.pos - p).Magnitude < 400 then rec = e break end
+                end
+            end
+            if not rec then
+                rec = { name = c[2], path = c[3], first = p, firstT = t, pos = p, t = t }
+                planes[#planes + 1] = rec
+                if not planeCandLogged[c[3]] then
+                    planeCandLogged[c[3]] = true
+                    dlog(string.format("watching %s at %s (%.0f up) - could it be the plane?", c[3], fmt(p), me and p.Y - me.Y or 0))
+                end
+            elseif t - rec.t > 0.05 and (p - rec.pos).Magnitude > 0.5 then
+                local v = (p - rec.first) * (1 / math.max(t - rec.firstT, 0.05))
+                rec.vel = v
+                rec.pos, rec.t = p, t
+            end
+            rec.seenT = t
+            -- fast + high = a plane (and not the airstrike jet)
+            local hv = rec.vel and flat(rec.vel).Magnitude or 0
+            if c.named then rec.named = true end
+            -- named "...plane...": a plane as soon as it moves; anything else has to be fast and high
+            rec.isPlane = rec.named and hv >= 5 or (hv >= CONFIG.PlaneMinSpeed and (not me or p.Y - me.Y >= CONFIG.PlaneMinHeight))
+            if rec.isPlane and not rec.logged then
+                rec.logged = true
+                local dir = flat(rec.vel).Unit
+                -- closest the path comes to you
+                local pass = me and math.abs(dot(flat(me - p), v3(-dir.Z, 0, dir.X))) or 0
+                local txt = string.format("airdrop plane? %s heading %s at %.0f st/s, %.0f up - its path passes %d studs from you",
+                    c[2], compass(rec.vel), hv, me and p.Y - me.Y or 0, math.floor(pass))
+                log(txt .. " (" .. c[3] .. ")")
+                dlog("plane " .. c[3] .. " children: " .. childList(c[1]))
+                dropNews.text, dropNews.t = string.format("PLANE %s heading %s - path %d studs from you", c[2], compass(rec.vel), math.floor(pass)), t
+            end
+        end
+    end
+    for i = #planes, 1, -1 do
+        if t - (planes[i].seenT or planes[i].firstT) > 2 then
+            if planes[i].isPlane then log("plane " .. planes[i].name .. " gone") end
+            table.remove(planes, i)
+        end
+    end
+end
+
+-- the plane's line: from crates dropped by it too (crates spawn along its path)
+local function dropLine()
+    -- two crates that appeared within 10 s of each other and are a few hundred studs apart = the plane's line
+    local a, b
+    for i = 1, #drops do
+        for j = i + 1, #drops do
+            local e1, e2 = drops[i], drops[j]
+            local gap = math.abs(e1.firstT - e2.firstT)
+            if gap < 10 and gap >= 0.5 and flat(e1.startPos - e2.startPos).Magnitude > 30 then
+                if e1.firstT > e2.firstT then e1, e2 = e2, e1 end
+                a, b = e1, e2
+            end
+        end
+    end
+    if not a then return nil end
+    local d = flat(b.startPos - a.startPos)
+    local speed = d.Magnitude / math.max(b.firstT - a.firstT, 0.1)
+    return a.startPos, d.Unit, speed, b
+end
+
+local function drawPlanes(me)
+    local i = 0
+    local gy = me and me.Y - 3 or 0
+    for _, e in ipairs(planes) do
+        if e.isPlane and i < #planeDraw then
+            i = i + 1
+            local d = planeDraw[i]
+            local dir = flat(e.vel).Unit
+            local L = CONFIG.PlaneLineLength
+            local p = e.pos
+            seg3(d.ahead, p, p + dir * L)
+            seg3(d.behind, p - dir * L, p)
+            -- its track on the ground (where crates come down under it)
+            local g = v3(p.X, gy, p.Z)
+            seg3(d.ground, g - dir * L, g + dir * L)
+            d.drop.Visible = false
+            local sp = screenPoint(p + v3(0, 8, 0))
+            if sp then
+                d.label.Text = string.format("PLANE %s  %s %d st/s  %d studs", e.name, compass(e.vel), math.floor(flat(e.vel).Magnitude),
+                    me and math.floor((p - me).Magnitude) or 0)
+                d.label.Position, d.label.Visible = sp, true
+            else
+                d.label.Visible = false
+            end
+        end
+    end
+    -- no plane object seen? draw the line the crates came from instead
+    if i == 0 then
+        local p0, dir, speed, last = dropLine()
+        if p0 and not last.lineChecked then
+            -- how good was the one-crate guess? (logged once per line)
+            last.lineChecked = true
+            for _, e in ipairs(drops) do
+                if e.earlyDir and e ~= last and e.guessShown then
+                    local ang = math.deg(math.acos(clamp(math.abs(dot(e.earlyDir, dir)), -1, 1)))
+                    log(string.format("the one-crate guess was %.0f degrees off the real line", ang))
+                end
+            end
+        end
+        if not p0 then
+            -- only one crate so far: guess the line from the way it drifted off the plane (dimmer, marked as a guess)
+            local newest
+            for _, e in ipairs(drops) do
+                if e.earlyDir and not e.landed and now() - e.firstT < 15 and (not newest or e.firstT > newest.firstT) then newest = e end
+            end
+            if newest and CONFIG.DropLineGuess then
+                newest.guessShown = true
+                local d = planeDraw[1]
+                local L = CONFIG.PlaneLineLength
+                local g = v3(newest.startPos.X, gy, newest.startPos.Z)
+                d.ground.Transparency = 0.5
+                seg3(d.ground, g - newest.earlyDir * L, g + newest.earlyDir * L)
+                local planeNow = newest.startPos + newest.earlyDir * CONFIG.DropPlaneSpeed * (now() - newest.firstT)
+                seg3(d.ahead, planeNow, planeNow + newest.earlyDir * L)
+                d.behind.Visible, d.drop.Visible = false, false
+                local sp = screenPoint(planeNow + v3(0, 8, 0))
+                if sp then
+                    d.label.Text = string.format("drop plane? (guess from 1 crate) %s", compass(newest.earlyDir))
+                    d.label.Position, d.label.Visible = sp, true
+                else
+                    d.label.Visible = false
+                end
+                i = 1
+            end
+        end
+        if p0 then
+            planeDraw[1].ground.Transparency = 1
+            i = 1
+            local d = planeDraw[1]
+            local L = CONFIG.PlaneLineLength
+            local g = v3(p0.X, gy, p0.Z)
+            seg3(d.ground, g - dir * L, g + dir * L)
+            -- where the plane is now (it keeps flying the same line)
+            local nowPos = last.startPos + dir * speed * (now() - last.firstT)
+            seg3(d.ahead, nowPos, nowPos + dir * L)
+            seg3(d.behind, p0 - dir * 200, nowPos)
+            d.drop.Visible = false
+            local sp = screenPoint(nowPos + v3(0, 8, 0))
+            if sp then
+                d.label.Text = string.format("drop plane (from crates)  %s ~%d st/s", compass(dir), math.floor(speed))
+                d.label.Position, d.label.Visible = sp, true
+            else
+                d.label.Visible = false
+            end
+            if not last.lineLogged then
+                last.lineLogged = true
+                local pass = me and math.abs(dot(flat(me - p0), v3(-dir.Z, 0, dir.X))) or 0
+                log(string.format("airdrop line from 2 crates: heading %s, plane ~%.0f st/s, passes %d studs from you", compass(dir), speed, math.floor(pass)))
+            end
+        end
+    end
+    for j = i + 1, #planeDraw do
+        local d = planeDraw[j]
+        d.ahead.Visible, d.behind.Visible, d.ground.Visible, d.drop.Visible, d.label.Visible = false, false, false, false, false
+    end
+end
+
+-- ---------- precision strikes (A-10 + missile) ----------
+local prec = { planes = {}, missiles = {}, hits = {} }
+local precDraw = { ring = {}, line = newDrawing("Line", { Thickness = 2, Transparency = 1, Color = CONFIG.ColorPrecision }),
+    plane = newDrawing("Line", { Thickness = 1, Transparency = 1, Color = CONFIG.ColorPrecision }),
+    label = newDrawing("Text", { Size = 15, Center = true, Outline = true, Color = CONFIG.ColorPrecision }),
+    hud = newDrawing("Text", { Size = CONFIG.TextSize + 2, Center = true, Outline = true, Color = CONFIG.ColorPrecision }),
+    esc = newDrawing("Line", { Thickness = 3, Transparency = 1, Color = CONFIG.ColorEscape }) }
+for i = 1, 24 do precDraw.ring[i] = newDrawing("Line", { Thickness = 2, Transparency = 1, Color = CONFIG.ColorPrecision }) end
+local function plog(sx) if CONFIG.PrecisionDebug then print("[Precision] " .. sx) end end
+
+-- follow things by name: same record = closest to where it should be by now
+local function follow(list, name, p, t, maxJump)
+    local rec
+    for _, e in ipairs(list) do
+        local guess = e.pos + (e.vel or v3(0, 0, 0)) * (t - e.t)
+        if (guess - p).Magnitude < maxJump or (e.pos - p).Magnitude < maxJump then rec = e break end
+    end
+    local isNew = false
+    if not rec then
+        rec = { name = name, pos = p, t = t, firstT = t, first = p, samples = {} }
+        list[#list + 1] = rec
+        isNew = true
+    end
+    if (p - rec.pos).Magnitude > 0.2 or isNew then
+        rec.samples[#rec.samples + 1] = { t, p }
+        if #rec.samples > 10 then table.remove(rec.samples, 1) end
+        -- velocity over the recent samples (positions arrive in bursts)
+        local a, b = rec.samples[1], rec.samples[#rec.samples]
+        if b[1] - a[1] > 0.08 then rec.vel = (b[2] - a[2]) * (1 / (b[1] - a[1])) end
+        rec.pos, rec.t = p, t
+    end
+    rec.seenT = t
+    return rec, isNew
+end
+
+-- where a missile hits: straight along its current flight down to the ground guess
+local function missileImpact(m, me)
+    if not m.vel or m.vel.Y > -1 then return nil end
+    local gy = me and (me.Y - 3) or 0
+    local tHit = (m.pos.Y - gy) / -m.vel.Y
+    if tHit > 30 then return nil end
+    return v3(m.pos.X + m.vel.X * tHit, gy, m.pos.Z + m.vel.Z * tHit), tHit
+end
+
+-- The A-10 + Missile are a server event: the missile goes after the airdrop plane (its TargetVal points at it).
+-- No danger ring / top-of-screen warning - just a line in the side panel, "AIRDROP INTERCEPTED" when the
+-- MissileExplosion shows up, and the missile's target is used to find the (otherwise invisible) supply plane.
+local function instPath(inst)
+    local parts = {}
+    local cur = inst
+    for _ = 1, 8 do
+        local n = cur and safe(function() return cur.Name end)
+        if not n then break end
+        local par = safe(function() return cur.Parent end)
+        if par == nil or n == "Workspace" or safe(function() return cur.ClassName end) == "Workspace" then
+            table.insert(parts, 1, "Workspace")
+            break
+        end
+        table.insert(parts, 1, n)
+        cur = par
+    end
+    return table.concat(parts, "/")
+end
+local function scanPrecHits()
+    local deb = folder(CONFIG.DebrisFolder)
+    local t = now()
+    for _, k in ipairs(deb and safe(function() return deb:GetChildren() end) or {}) do
+        if safe(function() return k.Name end) == CONFIG.PrecExplosionName then
+            local p = safe(function() return k.Position end) or posOf(k)
+            local key = p and sig(CONFIG.PrecExplosionName, p)
+            if key and not seen[key] then
+                seen[key] = t
+                local s = nil
+                for _, st in ipairs(strikes) do
+                    if st.kind == "precision" and st.target and flat(st.target - p).Magnitude < 400 then s = st break end
+                end
+                if not s then
+                    -- no warning for this one (missed the arrow): still record it
+                    s = newStrike("precision")
+                    s.kind, s.target, s.dir, s.eta = "precision", p, v3(0, 0, -1), t
+                    log("PRECISION STRIKE hits at " .. fmt(p) .. " (no warning caught)")
+                end
+                if not s.firstHit then
+                    s.firstHit = t
+                    stats.seen, stats.lastBoom = stats.seen + 1, t
+                    log(string.format("PRECISION STRIKE firing - %.1fs %s the countdown%s", math.abs(t - (s.eta or t)),
+                        t >= (s.eta or t) and "after" or "before", s.tArrow and string.format(" (%.1fs after the arrow)", t - s.tArrow) or ""))
+                end
+                s.hits = s.hits or {}
+                s.hits[#s.hits + 1] = p
+                s.boom = t -- keeps the zone up while it's still firing
+            end
+        end
+    end
+    -- finished gun runs: report where the hits went (for tuning the zone)
+    for _, s in ipairs(strikes) do
+        if s.kind == "precision" and s.boom and not s.reported and t - s.boom > 1 then
+            s.reported = true
+            local lo, hi, side = 1e9, -1e9, 0
+            for _, p in ipairs(s.hits) do
+                local a, d = strikeCoords(s, p)
+                lo, hi, side = math.min(lo, a), math.max(hi, a), math.max(side, math.abs(d))
+            end
+            log(string.format("precision strike done: %d hits over %.1fs, from %d to %d studs along the line, up to %d to the side",
+                #s.hits, s.boom - s.firstHit, math.floor(lo), math.floor(hi), math.floor(side)))
+            -- fine-tune the timing like the airstrike does
+            if CONFIG.LearnFromStrikes and s.tArrow then
+                local m = s.firstHit - s.tArrow
+                if m > 5 and m < 20 then
+                    CONFIG.PrecArrowToFire = CONFIG.PrecArrowToFire * 0.7 + m * 0.3
+                    _G.AirstrikeLearned = _G.AirstrikeLearned or {}
+                    _G.AirstrikeLearned.PrecArrowToFire = CONFIG.PrecArrowToFire
+                end
+            end
+        end
+    end
+end
+local function scanPrecision()
+    pcall(scanPrecHits)
+    if not CONFIG.Precision then return end
+    local t = now()
+    local vp = folder(CONFIG.DebrisFolder, CONFIG.JetFolder)
+    local me = myRoot()
+    for _, k in ipairs(vp and safe(function() return vp:GetChildren() end) or {}) do
+        local n = safe(function() return k.Name end)
+        if n == CONFIG.PrecisionPlane or n == CONFIG.PrecisionMissile then
+            local p = posOf(k)
+            if p then
+                local list = (n == CONFIG.PrecisionPlane) and prec.planes or prec.missiles
+                local rec, isNew = follow(list, n, p, t, n == CONFIG.PrecisionPlane and 1500 or 800)
+                if isNew then
+                    -- a precision strike waiting for its A-10? then this is the gun run, not an interception
+                    local ps = (n == CONFIG.PrecisionPlane) and nearestStrike(p, 1e9, "precision")
+                    if ps and not ps.a10 then
+                        ps.a10 = rec
+                        ps.a10Dir = flat(ps.target - p).Unit
+                        ps.dir = ps.a10Dir
+                        local fromA10 = t + CONFIG.PrecA10ToFire
+                        if flat(ps.target - p).Magnitude > 8000 then ps.eta = (ps.eta + fromA10) / 2 end
+                        rec.precision = true
+                        log(string.format("A-10 for the precision strike at %s, %d studs out, coming from the %s - gun run in %.1fs",
+                            fmt(p), math.floor(flat(ps.target - p).Magnitude), compass(p - ps.target), ps.eta - t))
+                    else
+                        plog(string.format("%s appeared at %s (%.0f studs from you) - interception event", n, fmt(p), me and (p - me).Magnitude or 0))
+                        prec.eventT = t
+                    end
+                end
+                -- the gun run's heading from the A-10's actual flight
+                if rec.precision and rec.vel and flat(rec.vel).Magnitude > 200 then
+                    for _, ps in ipairs(strikes) do
+                        if ps.a10 == rec and not ps.boom then
+                            local h = flat(rec.vel).Unit
+                            -- it flies at the target; only bend the line a little toward its real heading
+                            ps.a10Dir = (ps.a10Dir * 0.7 + h * 0.3).Unit
+                            ps.dir = ps.a10Dir
+                        end
+                    end
+                end
+                if n == CONFIG.PrecisionMissile and not rec.targetLogged then
+                    -- what is it chasing? (the airdrop plane)
+                    local tv = safe(function() return k:FindFirstChild("TargetVal") end)
+                    local target = tv and safe(function() return tv.Value end)
+                    if target then
+                        rec.targetLogged = true
+                        local tn = safe(function() return target.Name end) or "?"
+                        local tpath = instPath(target)
+                        local tp = posOf(target)
+                        plog(string.format("missile is chasing %s (%s) at %s", tn, tpath, fmt(tp)))
+                        -- track the target as a plane
+                        if tpath ~= "" then watch.planePaths[tpath] = t end
+                    elseif t - rec.firstT > 1 and not rec.targetLogged then
+                        rec.targetLogged = true
+                        plog("missile's TargetVal can't be read on this executor")
+                    end
+                end
+            end
+        end
+    end
+    -- the interception itself
+    local deb = folder(CONFIG.DebrisFolder)
+    for _, k in ipairs(deb and safe(function() return deb:GetChildren() end) or {}) do
+        if safe(function() return k.Name end) == "MissileExplosion" then
+            local p = posOf(k)
+            local key = p and sig("MissileExplosion", p)
+            if key and not seen[key] then
+                seen[key] = t
+                prec.interceptT, prec.interceptPos = t, p
+                -- someone had the precision strike tool out lately -> it's probably theirs, not an interception
+                prec.kind = "AIRDROP INTERCEPTED"
+                log(string.format("%s - missile blew up at %s (%.0f up, %.0f studs from you)", prec.kind, fmt(p),
+                    me and p.Y - me.Y or 0, me and (p - me).Magnitude or 0))
+            end
+        end
+    end
+    -- forget things that are gone or just sitting there
+    for _, list in ipairs({ prec.missiles, prec.planes }) do
+        for i = #list, 1, -1 do
+            local e = list[i]
+            if t - e.seenT > 1 or (t - e.t > 3 and t - e.firstT > 3) then table.remove(list, i) end
+        end
+    end
+end
+
+local function drawPrecision(me)
+    -- nothing on the screen itself: see the side panel
+    for _, l in ipairs(precDraw.ring) do l.Visible = false end
+    precDraw.line.Visible, precDraw.label.Visible, precDraw.hud.Visible, precDraw.esc.Visible, precDraw.plane.Visible = false, false, false, false, false
+end
+
+-- ---------- who's holding a strike tool ----------
+-- an equipped tool sits inside the character model (in the backpack otherwise)
+local holders = {}        -- name -> { tool, since, pos }
+local toolNews = { text = nil, t = 0 }
+local toolDraw = {}
+for i = 1, 6 do toolDraw[i] = newDrawing("Text", { Size = 15, Center = true, Outline = true, Color = CONFIG.ColorTool }) end
+local lastToolScan = 0
+local function nice(toolName) -- "PublicPrecisionStrike" -> "Precision Strike"
+    local n = toolName:gsub(CONFIG.ToolKeyword, "")
+    n = n:gsub("(%l)(%u)", "%1 %2")
+    return n ~= "" and n or toolName
+end
+local function scanTools()
+    if not CONFIG.ToolWatch then return end
+    local t = now()
+    if t - lastToolScan < 1 / CONFIG.ToolScanHz then return end
+    lastToolScan = t
+    local me = myRoot()
+    local still = {}
+    -- players' characters, plus NPCs (models with a Humanoid directly in Workspace)
+    local who = {}
+    for _, pl in ipairs(safe(function() return Players:GetPlayers() end) or {}) do
+        local nm = safe(function() return pl.Name end)
+        if nm then who[#who + 1] = { nm, safe(function() return pl.Character end) } end
+    end
+    for _, m in ipairs(safe(function() return Workspace:GetChildren() end) or {}) do
+        if safe(function() return m.ClassName end) == "Model" and safe(function() return m:FindFirstChild("Humanoid") end) then
+            local nm = safe(function() return m.Name end)
+            if nm and not Players:FindFirstChild(nm) then who[#who + 1] = { nm, m } end
+        end
+    end
+    for _, w in ipairs(who) do
+        local nm = w[1]
+        if nm and (CONFIG.ToolIncludeSelf or nm ~= LocalPlayer.Name) then
+            local c = w[2]
+            local tool = nil
+            for _, k in ipairs(c and safe(function() return c:GetChildren() end) or {}) do
+                if safe(function() return k.ClassName end) == "Tool" then
+                    local tn = safe(function() return k.Name end) or ""
+                    if string.find(tn, CONFIG.ToolKeyword, 1, true) then tool = tn break end
+                end
+            end
+            if tool then
+                local r = safe(function() return c:FindFirstChild("HumanoidRootPart") end)
+                local p = r and safe(function() return r.Position end)
+                still[nm] = true
+                local h = holders[nm]
+                if string.find(tool, CONFIG.TraceToolWord, 1, true) then stats.precToolT = t end
+                if not h or h.tool ~= tool then
+                    holders[nm] = { tool = tool, since = t, pos = p }
+                    local txt = string.format("%s took out %s%s", nm, nice(tool),
+                        (p and me) and string.format(" - %d studs %s", math.floor((p - me).Magnitude), bearingWord(p, me)) or "")
+                    toolNews.text, toolNews.t = txt, t
+                    log(txt .. " (" .. tool .. ")")
+                else
+                    h.pos = p
+                end
+            end
+        end
+    end
+    for nm, h in pairs(holders) do
+        if not still[nm] then
+            log(string.format("%s put away %s (held %.0fs)", nm, nice(h.tool), t - h.since))
+            holders[nm] = nil
+        end
+    end
+end
+local function drawTools(me)
+    local i = 0
+    for nm, h in pairs(holders) do
+        if i >= #toolDraw then break end
+        local sp = h.pos and screenPoint(h.pos + v3(0, 5, 0))
+        if sp then
+            i = i + 1
+            local d = toolDraw[i]
+            d.Text = string.format("%s: %s  %d studs", nm, string.upper(nice(h.tool)), me and math.floor((h.pos - me).Magnitude) or 0)
+            d.Position, d.Visible = sp, true
+        end
+    end
+    for j = i + 1, #toolDraw do toolDraw[j].Visible = false end
+end
+
+-- ---------- per-frame ----------
+-- ---------- TRACE: precision strike debug recorder ----------
+-- Starts when anyone (you too) holds a tool with TraceToolWord in its name, when an A-10 / Missile shows up,
+-- or with the TraceKey. Records every new thing in Workspace/Debris (deep) + Workspace's top level:
+-- path, class, size, children, values, sounds, and its position ~10x a second; prints a path summary
+-- for each thing when it goes away, and a timeline when the trace ends.
+local trace = { active = false, tracks = {}, done = {}, old = {}, events = {}, booms = {}, holders = {}, lastScan = 0,
+    lastAct = 0, t0 = 0, keyDown = false, startReq = false, stopReq = false, lines = {}, nTracks = 0 }
+for i = 1, 80 do trace.lines[i] = newDrawing("Line", { Thickness = 1, Transparency = 1, Color = Color3.fromRGB(230, 90, 255) }) end
+local function tlog(s) print("[Trace] " .. s) end
+local function tt(t) return string.format("T+%.2f", t - trace.t0) end
+local function fmt1(v) return v and string.format("%.1f,%.1f,%.1f", v.X, v.Y, v.Z) or "?" end
+local function valueText(k)
+    local cls = safe(function() return k.ClassName end) or ""
+    if not string.find(cls, "Value", 1, true) then return nil end
+    local v = safe(function() return k.Value end)
+    if v == nil then return "nil" end
+    if cls == "CFrameValue" then
+        local p, l = safe(function() return v.Position end), safe(function() return v.LookVector end)
+        return string.format("pos %s look %s", fmt1(p), fmt1(l))
+    elseif cls == "ObjectValue" then return instPath(v)
+    elseif cls == "Vector3Value" then return fmt1(v) end
+    return tostring(v)
+end
+-- children / values / sounds of a new thing, a few levels down
+local function describe(inst, depth, out, prefix)
+    out = out or { kids = {}, values = {}, sounds = {}, scripts = {} }
+    prefix = prefix or ""
+    local kids = safe(function() return inst:GetChildren() end) or {}
+    for i, k in ipairs(kids) do
+        if i > 25 then break end
+        local n = safe(function() return k.Name end) or "?"
+        local cls = safe(function() return k.ClassName end) or "?"
+        if prefix == "" then out.kids[#out.kids + 1] = n .. "(" .. cls .. ")" end
+        local vt = valueText(k)
+        if vt then out.values[#out.values + 1] = prefix .. n .. " = " .. vt end
+        if cls == "Sound" then out.sounds[#out.sounds + 1] = prefix .. n end
+        if string.find(cls, "Script", 1, true) or cls == "RemoteEvent" or string.find(cls, "Velocity", 1, true)
+            or string.find(cls, "Force", 1, true) or string.find(cls, "Constraint", 1, true) or cls == "BodyGyro" or cls == "BodyPosition" then
+            out.scripts[#out.scripts + 1] = prefix .. n .. "(" .. cls .. ")"
+        end
+        if depth > 1 then describe(k, depth - 1, out, prefix .. n .. "/") end
+    end
+    return out
+end
+local function lookOf(inst)
+    local cf = safe(function() return inst.CFrame end)
+    if cf then return safe(function() return cf.LookVector end) end
+    local pp = safe(function() return inst.PrimaryPart end)
+    cf = pp and safe(function() return pp.CFrame end)
+    if cf then return safe(function() return cf.LookVector end) end
+    for _, k in ipairs(safe(function() return inst:GetChildren() end) or {}) do
+        cf = safe(function() return k.CFrame end)
+        if cf then return safe(function() return cf.LookVector end) end
+    end
+    return nil
+end
+local function traceIgnore(n)
+    return n == "Terrain" or n == "Map" or n == "Camera" or Players:FindFirstChild(n) ~= nil
+end
+function trace.start(why)
+    if trace.active then trace.lastAct = now() return end
+    trace.active, trace.t0, trace.lastAct, trace.why = true, now(), now(), why
+    trace.tracks, trace.done, trace.events, trace.booms, trace.old, trace.nTracks = {}, {}, {}, {}, {}, 0
+    -- what's there already (ignored unless it starts moving)
+    trace.collect(function(path, inst, p) trace.old[path] = trace.old[path] or {} table.insert(trace.old[path], p) end)
+    local me = myRoot()
+    tlog(string.rep("=", 60))
+    tlog(string.format("TRACE STARTED (%s) - you at %s", why, fmt(me)))
+    tlog("recording everything new in Workspace + Workspace/Debris, positions every 0.1s")
+end
+-- walks Workspace top level + Workspace/Debris (deep); calls fn(path, inst, pos, cls)
+function trace.collect(fn)
+    local n = 0
+    local function walk(inst, path, depth)
+        for _, k in ipairs(safe(function() return inst:GetChildren() end) or {}) do
+            n = n + 1
+            if n > 600 then return end
+            local nm = safe(function() return k.Name end) or "?"
+            local cls = safe(function() return k.ClassName end) or "?"
+            if not traceIgnore(nm) then
+                local p = (cls == "Model") and posDeep(k, 4) or safe(function() return k.Position end)
+                local kp = path .. "/" .. nm
+                if p then fn(kp, k, p, cls) end
+                -- folders get walked; models are one thing (their parts move with them)
+                if (cls == "Folder" or (cls == "Model" and not p)) and depth > 0 then walk(k, kp, depth - 1) end
+            end
+        end
+    end
+    local deb = safe(function() return Workspace:FindFirstChild(CONFIG.DebrisFolder) end)
+    if deb then walk(deb, "Workspace/" .. CONFIG.DebrisFolder, 4) end
+    for _, k in ipairs(safe(function() return Workspace:GetChildren() end) or {}) do
+        local nm = safe(function() return k.Name end) or "?"
+        local cls = safe(function() return k.ClassName end) or "?"
+        if nm ~= CONFIG.DebrisFolder and not traceIgnore(nm) and cls ~= "Folder" and not safe(function() return k:FindFirstChild("Humanoid") end) then
+            local p = (cls == "Model") and posDeep(k, 4) or safe(function() return k.Position end)
+            if p then fn("Workspace/" .. nm, k, p, cls) end
+        end
+    end
+end
+local function isOld(path, p)
+    for _, q in ipairs(trace.old[path] or {}) do if (q - p).Magnitude < 10 then return true end end
+    return false
+end
+function trace.scan()
+    local t = now()
+    local seenThis = {}
+    trace.collect(function(path, inst, p, cls)
+        local list = trace.tracks[path]
+        -- match to an existing track (same path, close to where it should be)
+        local best, bd = nil, nil
+        for _, tr in ipairs(list or {}) do
+            if not seenThis[tr] then
+                local dt = t - tr.lastT
+                local guess = tr.last + tr.vel * dt
+                local d = (guess - p).Magnitude
+                -- moving: where it should be by now; still: must stay put (lots of same-named explosions sit
+                -- side by side); the only one with this name: it can jump far (fast planes, bursty updates)
+                local lim = tr.vel.Magnitude < 1 and 3 or (40 + tr.vel.Magnitude * dt * 0.6 + 60)
+                if #list == 1 then lim = math.max(lim, 3000) end
+                if d < lim and (not bd or d < bd) then best, bd = tr, d end
+            end
+        end
+        if not best and isOld(path, p) then return end
+        if not best then
+            -- new thing
+            trace.nTracks = trace.nTracks + 1
+            local me = myRoot()
+            local size = safe(function() return inst.Size end)
+            local info = describe(inst, 3)
+            best = { id = trace.nTracks, path = path, name = safe(function() return inst.Name end) or "?", cls = cls, first = p, firstT = t,
+                last = p, lastT = t, vel = v3(0, 0, 0), samples = { { t = t, p = p } }, info = info }
+            trace.tracks[path] = trace.tracks[path] or {}
+            table.insert(trace.tracks[path], best)
+            trace.lastAct = t
+            local look = lookOf(inst)
+            tlog(string.format("%s #%d NEW %s (%s) at %s  size %s  look %s  - %d studs from you%s", tt(t), best.id, path, cls, fmt1(p),
+                size and fmt1(size) or "-", look and fmt1(look) or "-", me and math.floor((p - me).Magnitude) or -1,
+                me and string.format(", %d up", math.floor(p.Y - me.Y)) or ""))
+            if #info.kids > 0 then tlog("      children: " .. table.concat(info.kids, ", ")) end
+            for _, s in ipairs(info.values) do tlog("      value " .. s) end
+            if #info.sounds > 0 then tlog("      sounds: " .. table.concat(info.sounds, ", ")) end
+            if #info.scripts > 0 then tlog("      movers/scripts: " .. table.concat(info.scripts, ", ")) end
+            for nm, h in pairs(trace.holders) do
+                if h.pos then tlog(string.format("      from holder %s: %d studs, %d up", nm, math.floor((p - h.pos).Magnitude), math.floor(p.Y - h.pos.Y))) end
+            end
+            trace.events[#trace.events + 1] = { t = t, text = string.format("#%d %s appeared at %s", best.id, best.name, fmt(p)) }
+            local ln = string.lower(best.name)
+            if string.find(ln, "explo", 1, true) or string.find(ln, "boom", 1, true) or string.find(ln, "blast", 1, true) then
+                trace.booms[#trace.booms + 1] = { t = t, p = p, name = best.name }
+                trace.events[#trace.events + 1] = { t = t, text = "EXPLOSION " .. best.name .. " at " .. fmt(p) }
+            end
+        else
+            local dt = t - best.lastT
+            if (p - best.last).Magnitude > 0.05 and dt > 0 then
+                local v = (p - best.last) * (1 / dt)
+                best.vel = (best.vel.Magnitude == 0) and v or (best.vel * 0.4 + v * 0.6)
+                best.moved = true
+            end
+            best.last, best.lastT = p, t
+            local smp = best.samples
+            if #smp < 2000 then smp[#smp + 1] = { t = t, p = p, look = (#smp % 5 == 0) and lookOf(inst) or nil } end
+        end
+        seenThis[best] = true
+        best.seenT = t
+    end)
+    -- gone things
+    for path, list in pairs(trace.tracks) do
+        for i = #list, 1, -1 do
+            local tr = list[i]
+            if t - (tr.seenT or tr.lastT) > 0.6 then
+                table.remove(list, i)
+                trace.summary(tr, t)
+                trace.done[#trace.done + 1] = tr
+                trace.lastAct = t
+            end
+        end
+    end
+end
+-- least squares fit y = a + b x + c x^2 -> returns c
+local function quadC(xs, ys)
+    local n = #xs
+    if n < 4 then return nil end
+    local s = { 0, 0, 0, 0, 0 } local r = { 0, 0, 0 }
+    for i = 1, n do
+        local x, y = xs[i], ys[i]
+        local xp = 1
+        for j = 1, 5 do s[j] = s[j] + xp if j <= 3 then r[j] = r[j] + xp * y end xp = xp * x end
+    end
+    -- solve [[s1 s2 s3][s2 s3 s4][s3 s4 s5]] * [a b c] = r
+    local m = { { s[1], s[2], s[3], r[1] }, { s[2], s[3], s[4], r[2] }, { s[3], s[4], s[5], r[3] } }
+    for c = 1, 3 do
+        local piv = c
+        for rr = c + 1, 3 do if math.abs(m[rr][c]) > math.abs(m[piv][c]) then piv = rr end end
+        m[c], m[piv] = m[piv], m[c]
+        if math.abs(m[c][c]) < 1e-9 then return nil end
+        for rr = 1, 3 do
+            if rr ~= c then
+                local f = m[rr][c] / m[c][c]
+                for k = c, 4 do m[rr][k] = m[rr][k] - f * m[c][k] end
+            end
+        end
+    end
+    return m[3][4] / m[3][3]
+end
+local function angleBetween(a, b)
+    if a.Magnitude < 1e-6 or b.Magnitude < 1e-6 then return nil end
+    return math.deg(math.acos(clamp(dot(a.Unit, b.Unit), -1, 1)))
+end
+local function dirAt(smp, i0, i1)
+    if i1 <= i0 then return nil end
+    local d = smp[i1].p - smp[i0].p
+    local dt = smp[i1].t - smp[i0].t
+    if dt <= 0 then return nil end
+    return d, d.Magnitude / dt
+end
+function trace.summary(tr, t)
+    local smp = tr.samples
+    local dur = tr.lastT - tr.firstT
+    local me = myRoot()
+    tlog(string.format("%s #%d END %s  lived %.2fs  %s -> %s", tt(t), tr.id, tr.path, dur, fmt1(tr.first), fmt1(tr.last)))
+    trace.events[#trace.events + 1] = { t = t, text = string.format("#%d %s gone (lived %.1fs) last at %s", tr.id, tr.name, dur, fmt(tr.last)) }
+    if not tr.moved or #smp < 3 then
+        tlog("      did not move")
+        return
+    end
+    local pathLen = 0
+    for i = 2, #smp do pathLen = pathLen + (smp[i].p - smp[i - 1].p).Magnitude end
+    local total = tr.last - tr.first
+    local hor = flat(total).Magnitude
+    tlog(string.format("      moved %.0f studs straight-line (%.0f along its path): %.0f sideways heading %s (%.0f deg), %.0f %s",
+        total.Magnitude, pathLen, hor, compass(total),
+        (math.deg(math.atan2 and math.atan2(total.X, -total.Z) or math.atan(total.X, -total.Z)) % 360),
+        math.abs(total.Y), total.Y < 0 and "down" or "up"))
+    if dur > 0 then
+        tlog(string.format("      avg speed %.0f st/s (sideways %.0f, vertical %+.0f) - dive angle %.1f deg",
+            pathLen / dur, hor / dur, total.Y / dur, math.deg(math.atan2 and math.atan2(-total.Y, hor) or math.atan(-total.Y, hor))))
+    end
+    -- speed + direction early / middle / late
+    local n = #smp
+    local a, b = math.max(1, math.floor(n * 0.33)), math.max(2, math.floor(n * 0.66))
+    local d1, s1 = dirAt(smp, 1, a)
+    local d2, s2 = dirAt(smp, a, b)
+    local d3, s3 = dirAt(smp, b, n)
+    tlog(string.format("      speed early %.0f / middle %.0f / late %.0f st/s", s1 or 0, s2 or 0, s3 or 0))
+    if d1 and d3 then
+        local turn = angleBetween(flat(d1), flat(d3))
+        local p1 = math.deg(math.atan2 and math.atan2(d1.Y, flat(d1).Magnitude) or math.atan(d1.Y, flat(d1).Magnitude))
+        local p3 = math.deg(math.atan2 and math.atan2(d3.Y, flat(d3).Magnitude) or math.atan(d3.Y, flat(d3).Magnitude))
+        tlog(string.format("      direction early %s -> late %s: turned %.1f deg sideways, pitch %.1f -> %.1f deg",
+            compass(d1), compass(d3), turn or 0, p1, p3))
+    end
+    -- how far it strays from a straight line
+    local maxDev, devAt = 0, nil
+    if total.Magnitude > 1 then
+        local u = total.Unit
+        for _, s in ipairs(smp) do
+            local r = s.p - tr.first
+            local dev = (r - u * dot(r, u)).Magnitude
+            if dev > maxDev then maxDev, devAt = dev, s.t end
+        end
+    end
+    tlog(string.format("      max %.1f studs off the straight line%s", maxDev, devAt and string.format(" (at +%.2fs)", devAt - tr.firstT) or ""))
+    -- gravity check: fit height vs time
+    local xs, ys = {}, {}
+    for _, s in ipairs(smp) do xs[#xs + 1] = s.t - tr.firstT ys[#ys + 1] = s.p.Y end
+    local c = quadC(xs, ys)
+    if c then tlog(string.format("      vertical accel %.1f st/s^2 (gravity would be -%.1f; ~0 = flies straight)", 2 * c, CONFIG.Gravity)) end
+    local hxs, hys = {}, {}
+    if total.Magnitude > 1 and hor > 1 then
+        local hu = flat(total).Unit
+        for _, s in ipairs(smp) do hxs[#hxs + 1] = s.t - tr.firstT hys[#hys + 1] = dot(flat(s.p - tr.first), hu) end
+        local ch = quadC(hxs, hys)
+        if ch then tlog(string.format("      sideways accel %.1f st/s^2 along its heading", 2 * ch)) end
+    end
+    -- the way it was facing vs the way it moved
+    local lk
+    for i = #smp, 1, -1 do if smp[i].look then lk = smp[i].look break end end
+    if lk then tlog(string.format("      facing %s (look %s) - %.0f deg from its movement", compass(lk), fmt1(lk), angleBetween(lk, total) or -1)) end
+    -- path points
+    local step = math.max(1, math.floor(n / 30))
+    local pts = {}
+    for i = 1, n, step do pts[#pts + 1] = string.format("%.2f:%s", smp[i].t - tr.firstT, fmt(smp[i].p)) end
+    if (n - 1) % step ~= 0 then pts[#pts + 1] = string.format("%.2f:%s", smp[n].t - tr.firstT, fmt(smp[n].p)) end
+    for i = 1, #pts, 6 do tlog("      path " .. table.concat(pts, "  ", i, math.min(#pts, i + 5))) end
+    -- where it ended vs explosions / holders / you
+    for _, bm in ipairs(trace.booms) do
+        if math.abs(bm.t - tr.lastT) < 4 then
+            tlog(string.format("      explosion %s %.2fs %s it ended, %.0f studs from its last spot (%.0f sideways)", bm.name,
+                math.abs(bm.t - tr.lastT), bm.t >= tr.lastT and "after" or "before", (bm.p - tr.last).Magnitude, flat(bm.p - tr.last).Magnitude))
+            -- where the straight line would have gone at the explosion's height
+            local v = tr.vel
+            if v.Y < -1 then
+                local tHit = (tr.last.Y - bm.p.Y) / -v.Y
+                local hit = tr.last + v * tHit
+                tlog(string.format("      its last velocity carried on to the explosion's height lands at %s - %.0f studs from the explosion", fmt(hit), flat(hit - bm.p).Magnitude))
+            end
+        end
+    end
+    for nm, h in pairs(trace.holders) do
+        if h.pos then
+            tlog(string.format("      holder %s: start %.0f studs from them, end %.0f studs from them", nm, (tr.first - h.pos).Magnitude, (tr.last - h.pos).Magnitude))
+            if h.look and total.Magnitude > 1 then tlog(string.format("      holder was facing %s, this flew %s (%.0f deg apart)", compass(h.look), compass(total), angleBetween(flat(h.look), flat(total)) or -1)) end
+        end
+    end
+    if me then tlog(string.format("      ended %.0f studs from you", (tr.last - me).Magnitude)) end
+end
+-- who holds the trace tool (you included), their spot + facing
+function trace.watchHolders()
+    local t = now()
+    local still = {}
+    for _, pl in ipairs(safe(function() return Players:GetPlayers() end) or {}) do
+        local nm = safe(function() return pl.Name end)
+        local c = safe(function() return pl.Character end)
+        local tool
+        for _, k in ipairs(c and safe(function() return c:GetChildren() end) or {}) do
+            if safe(function() return k.ClassName end) == "Tool" then
+                local tn = safe(function() return k.Name end) or ""
+                if string.find(tn, CONFIG.TraceToolWord, 1, true) then tool = k break end
+            end
+        end
+        if nm and tool then
+            still[nm] = true
+            local r = safe(function() return c:FindFirstChild("HumanoidRootPart") end)
+            local p = r and safe(function() return r.Position end)
+            local look = r and lookOf(r)
+            local cam = (nm == LocalPlayer.Name) and safe(function() return Workspace.CurrentCamera.CFrame.LookVector end)
+            local h = trace.holders[nm]
+            if h and h.gone then trace.holders[nm] = nil h = nil end
+            if not h then
+                if CONFIG.TraceAuto then trace.start(nm .. " took out " .. (safe(function() return tool.Name end) or "?")) end
+                h = { since = t, lastLog = 0 }
+                trace.holders[nm] = h
+                if trace.active then
+                    tlog(string.format("%s HOLDER %s took out %s at %s, facing %s (look %s)", tt(t), nm, safe(function() return tool.Name end) or "?", fmt1(p), look and compass(look) or "?", fmt1(look)))
+                    local info = describe(tool, 3)
+                    tlog("      tool parts: " .. table.concat(info.kids, ", "))
+                    for _, s in ipairs(info.values) do tlog("      tool value " .. s) end
+                    if #info.scripts > 0 then tlog("      tool scripts/remotes: " .. table.concat(info.scripts, ", ")) end
+                    trace.events[#trace.events + 1] = { t = t, text = nm .. " took out the tool at " .. fmt(p) }
+                end
+            end
+            h.pos, h.look = p, look
+            stats.precToolT = t
+            if trace.active and t - h.lastLog > 1 then
+                h.lastLog = t
+                tlog(string.format("%s   holder %s at %s facing %s%s", tt(t), nm, fmt(p), look and compass(look) or "?",
+                    cam and (" (your camera looks " .. fmt1(cam) .. ")") or ""))
+            end
+            trace.lastAct = trace.active and t or trace.lastAct
+        end
+    end
+    for nm, h in pairs(trace.holders) do
+        if not still[nm] and not h.gone then
+            if trace.active then
+                tlog(string.format("%s HOLDER %s put away / used the tool after %.1fs, last at %s facing %s", tt(t), nm, t - h.since, fmt(h.pos), h.look and compass(h.look) or "?"))
+                trace.events[#trace.events + 1] = { t = t, text = nm .. " stopped holding the tool (used it?)" }
+            end
+            h.gone = t
+        elseif not still[nm] and t - h.gone > CONFIG.TraceLength then trace.holders[nm] = nil
+        end
+    end
+end
+function trace.finish(why)
+    if not trace.active then return end
+    local t = now()
+    for path, list in pairs(trace.tracks) do
+        for _, tr in ipairs(list) do trace.summary(tr, t) trace.done[#trace.done + 1] = tr end
+    end
+    trace.tracks = {}
+    table.sort(trace.events, function(a, b) return a.t < b.t end)
+    tlog(string.rep("-", 60))
+    tlog(string.format("TRACE ENDED (%s) after %.1fs - %d things recorded. Timeline:", why, t - trace.t0, trace.nTracks))
+    for _, e in ipairs(trace.events) do tlog("   " .. tt(e.t) .. "  " .. e.text) end
+    tlog(string.rep("=", 60))
+    trace.active = false
+end
+function trace.step()
+    local okK, down = pcall(iskeypressed, CONFIG.TraceKey)
+    down = okK and down
+    if down and not trace.keyDown then
+        if trace.active then trace.stopReq = true else trace.startReq = true end
+    end
+    trace.keyDown = down
+    if stats.traceStart then stats.traceStart = false trace.startReq = true end
+    if stats.traceStop then stats.traceStop = false trace.stopReq = trace.active end
+    if trace.startReq then trace.startReq = false trace.start("started by hand") end
+    if trace.stopReq then trace.stopReq = false trace.finish("stopped by hand") end
+    if not CONFIG.Trace then if trace.active then trace.finish("trace turned off") end return end
+    trace.watchHolders()
+    -- the A-10 / missile showing up starts one too
+    if CONFIG.TraceAuto and not trace.active and (#prec.planes > 0 or #prec.missiles > 0) then trace.start("A-10 / missile showed up") end
+    if not trace.active then return end
+    local t = now()
+    if t - trace.lastScan >= CONFIG.TraceEvery then trace.lastScan = t trace.scan() end
+    local holding = false
+    for _, h in pairs(trace.holders) do if not h.gone then holding = true end end
+    if not holding and t - trace.lastAct > CONFIG.TraceLength then trace.finish("nothing new for " .. CONFIG.TraceLength .. "s") end
+    if t - trace.t0 > CONFIG.TraceMax then trace.finish("max length") end
+end
+function trace.draw()
+    local i = 0
+    if trace.active then
+        for _, list in pairs(trace.tracks) do
+            for _, tr in ipairs(list) do
+                if tr.moved then
+                    local smp = tr.samples
+                    local from = math.max(1, #smp - 15)
+                    for j = from + 1, #smp do
+                        i = i + 1
+                        if i > #trace.lines then break end
+                        seg3(trace.lines[i], smp[j - 1].p, smp[j].p)
+                    end
+                end
+            end
+        end
+    end
+    for j = i + 1, #trace.lines do trace.lines[j].Visible = false end
+end
+
+local function cleanup()
+    local t = now()
+    for _, s in ipairs(strikes) do
+        if s.boom and not s.learned and s.kind ~= "precision" and t - s.boom > 0.7 then
+            s.learned = true
+            log(string.format("%d explosions", #s.booms))
+            learn(s, s.booms)
+        end
+    end
+    for i = #strikes, 1, -1 do
+        local s = strikes[i]
+        if (s.boom and t - s.boom > 2) or (s.eta and t - s.eta > (s.kind == "precision" and 10 or 6)) or (not s.eta and t - s.created > 15) then table.remove(strikes, i) end
+    end
+    for k, v in pairs(seen) do if t - v > 30 then seen[k] = nil end end
+end
+
+local function drawStrike(d, s, me)
+    if not (s.target and s.dir) then hideStrikeDraw(d) return nil end
+    local t = now()
+    local left = (s.eta or t) - t
+    -- falling bombs give the exact time left
+    -- falling bombs: exact time left AND exact place - move the zone onto where the first bomb will land
+    -- (the bombs slow down as they fall, so instead of their speed this uses what the logs show:
+    --  each bomb lands BombTravel studs further along the flight line, BombFallTime seconds after it appears)
+    local firstHit = nil
+    local fb = s.kind ~= "precision" and s.firstBomb
+    if fb and s.dir then
+        local fp = flat(fb.pos) + s.dir * CONFIG.BombTravel
+        firstHit = v3(fp.X, s.target.Y, fp.Z)
+        left = math.min(left, fb.t + CONFIG.BombFallTime - now())
+        -- (for the log: what the old speed-based fall math would have said)
+        for _, b in ipairs(bombTracks) do
+            if b.strike == s and b.firstPos == fb.pos then
+                local hit = bombImpact(b, s.target.Y)
+                if hit then s.speedPred = hit end
+            end
+        end
+    end
+    -- (sanity: the bombs come off the jet, so their landing spot has to be near its flight line)
+    if firstHit and s.jet then
+        local along, side = strikeCoords(s, firstHit)
+        if math.abs(side) > 120 then firstHit = nil
+        elseif not s.bombLocked and math.abs(along) > CONFIG.JetUncertainty * 2 + 300 then firstHit = nil end
+    end
+    -- a strike called with its arrow already has the exact target: the bombs only set the countdown there
+    if firstHit and s.tArrow then s.bombPred = firstHit firstHit = nil end
+    if firstHit and not s.boom then
+        if not s.bombLocked then
+            s.guessTarget = s.target -- (to report how far off the earlier guess was)
+            log(string.format("bombs falling - zone moved %.0f studs onto where they'll land", flat(firstHit - s.dir * CONFIG.FirstBombAt - s.target).Magnitude))
+        end
+        s.target = v3(firstHit.X, s.target.Y, firstHit.Z) - s.dir * CONFIG.FirstBombAt
+        s.bombLocked = true
+        s.bombPred = firstHit
+    end
+    local dist = me and zoneDist(s, me) or 999
+    local inside = dist <= 0
+    local col = s.boom and CONFIG.ColorDanger or (inside and CONFIG.ColorDanger or (dist < 25 and CONFIG.ColorWarn or CONFIG.ColorSafe))
+    local y = s.target.Y + 0.3
+    local base = v3(s.target.X, y, s.target.Z)
+    local right = v3(-s.dir.Z, 0, s.dir.X)
+    local R = zoneRadius(s)
+    local isPrec = s.kind == "precision"
+    local zlo, zhi, unc = zoneRange(s)
+    local a0, a1 = base + s.dir * zlo, base + s.dir * zhi
+    d.side1.Color, d.side2.Color = col, col
+    seg3(d.side1, a0 + right * R, a1 + right * R)
+    seg3(d.side2, a0 - right * R, a1 - right * R)
+    -- rounded ends
+    for i = 1, ARC do
+        local function capPt(c, k, sign)
+            local ang = math.pi * k / ARC
+            return c + right * (R * math.cos(ang)) * sign + s.dir * (R * math.sin(ang)) * sign
+        end
+        d.cap1[i].Color, d.cap2[i].Color = col, col
+        seg3(d.cap2[i], capPt(a1, i - 1, 1), capPt(a1, i, 1))
+        seg3(d.cap1[i], capPt(a0, i - 1, -1), capPt(a0, i, -1))
+    end
+    -- the flight line through the middle, and a line up to the jet if there is one
+    d.center.Color = col
+    seg3(d.center, a0 - s.dir * 40, a1 + s.dir * 40)
+    if isPrec and not s.a10Dir then
+        d.center.Visible = false
+    end
+    local jetPos = isPrec and (s.a10 and s.a10.pos) or (s.jet and s.jet.last)
+    if jetPos and not (isPrec and s.firstHit and now() - s.firstHit > 1) and not (not isPrec and s.boom) then
+        d.jet.Color = CONFIG.ColorWarn
+        seg3(d.jet, jetPos, base)
+    else
+        d.jet.Visible = false
+    end
+    -- bomb impact markers (small rings)
+    for i, ring in ipairs(d.bombs) do
+        if i <= CONFIG.BombCount and not isPrec then
+            local c = base + s.dir * (CONFIG.FirstBombAt + (i - 1) * CONFIG.BombSpacing)
+            for j, l in ipairs(ring) do
+                local a1_, a2_ = (j - 1) / #ring * math.pi * 2, j / #ring * math.pi * 2
+                l.Color = col
+                seg3(l, c + v3(math.cos(a1_) * 4, 0, math.sin(a1_) * 4), c + v3(math.cos(a2_) * 4, 0, math.sin(a2_) * 4))
+            end
+        else
+            for _, l in ipairs(ring) do l.Visible = false end
+        end
+    end
+    -- label over the middle of the zone
+    local mid = screenPoint(base + s.dir * ((zlo + zhi) / 2) + v3(0, 3, 0))
+    if mid then
+        if isPrec then
+            d.label.Text = s.firstHit and "PRECISION STRIKE - FIRING" or string.format("PRECISION STRIKE %.1fs%s", math.max(0, left),
+                s.a10Dir and "  (A-10 gun run along the line)" or "  (direction unknown until the A-10 shows up)")
+        else
+            d.label.Text = s.boom and "BOOM" or string.format("AIRSTRIKE %.1fs%s", math.max(0, left),
+                unc > 0 and string.format("  (rough: +-%d studs along the line until the bombs drop)", unc) or "")
+        end
+        d.label.Color, d.label.Position, d.label.Visible = col, mid, true
+    else
+        d.label.Visible = false
+    end
+    return { s = s, left = left, dist = dist, inside = inside }
+end
+
+local function others(s)
+    if not CONFIG.ShowPeopleInZone then return nil end
+    local names = {}
+    for _, pl in ipairs(safe(function() return Players:GetPlayers() end) or {}) do
+        local nm = safe(function() return pl.Name end)
+        if nm and nm ~= LocalPlayer.Name then
+            local c = safe(function() return pl.Character end)
+            local r = c and safe(function() return c:FindFirstChild("HumanoidRootPart") end)
+            local p = r and safe(function() return r.Position end)
+            if p and zoneDist(s, p) <= 0 then names[#names + 1] = nm end
+        end
+    end
+    return #names > 0 and names or nil
+end
+
+local function updateHud(info, me)
+    local vp = safe(function() return Workspace.CurrentCamera.ViewportSize end)
+    local W, H = vp and vp.X or 1920, vp and vp.Y or 1080
+    local y = math.floor(H * CONFIG.HudY)
+    escapeLine.Visible, escapeHead1.Visible, escapeHead2.Visible = false, false, false
+    if not info then hud.Visible, hud2.Visible = false, false return end
+    local s = info.s
+    local left = math.max(0, info.left)
+    local what = s.kind == "precision" and "PRECISION STRIKE" or "AIRSTRIKE"
+    if s.boom and s.kind == "precision" and not info.inside then
+        hud.Text, hud.Color = "PRECISION STRIKE FIRING - stay out", CONFIG.ColorWarn
+        hud2.Visible = false
+    elseif s.boom and s.kind ~= "precision" then
+        hud.Text, hud.Color = "AIRSTRIKE HIT", CONFIG.ColorDanger
+        hud2.Visible = false
+    elseif info.inside and me then
+        -- quickest way out: straight to the side of the flight line (or straight out of the circle)
+        local _, d, right = strikeCoords(s, me)
+        local need = zoneRadius(s) - math.abs(d) + 6
+        local away = (d >= 0) and right or (right * -1)
+        if s.kind == "precision" and not s.a10Dir then
+            local r = flat(me - s.target)
+            away = r.Magnitude > 0.5 and r.Unit or v3(1, 0, 0)
+            need = zoneRadius(s) - r.Magnitude + 6
+        end
+        -- left / right as you're looking
+        local look = proj.look and flat(proj.look) or s.dir
+        look = look.Magnitude > 0.01 and look.Unit or s.dir
+        local camRight = v3(-look.Z, 0, look.X)
+        local side = dot(away, camRight)
+        local fwd = dot(away, look)
+        local word = math.abs(side) >= math.abs(fwd) and (side > 0 and "RIGHT" or "LEFT") or (fwd > 0 and "FORWARD" or "BACK")
+        hud.Text = s.boom and string.format("PRECISION STRIKE FIRING - RUN %s %d studs", word, math.ceil(need))
+            or string.format("%s IN %.1fs - RUN %s %d studs", what, left, word, math.ceil(need))
+        hud.Color = CONFIG.ColorDanger
+        local runSpeed = 16
+        hud2.Text = need / runSpeed > left and "you may not make it out in time - get behind something solid"
+            or (s.kind == "precision" and (s.a10Dir and "you're in the gun run" or "you're near the target - the A-10's line isn't known yet") or "you're in the bomb zone")
+        hud2.Color = CONFIG.ColorWarn
+        hud2.Visible = true
+        -- arrow on the ground showing the way out
+        local from = v3(me.X, s.target.Y + 0.3, me.Z)
+        local to = from + away * need
+        seg3(escapeLine, from, to)
+        seg3(escapeHead1, to, to - away * 4 + v3(-away.Z, 0, away.X) * 3)
+        seg3(escapeHead2, to, to - away * 4 - v3(-away.Z, 0, away.X) * 3)
+    else
+        hud.Text = string.format("%s IN %.1fs - %d studs away%s", what, left, math.floor(math.max(0, info.dist)),
+            info.dist < 25 and " - close, stay clear" or " - you're safe")
+        hud.Color = info.dist < 25 and CONFIG.ColorWarn or CONFIG.ColorSafe
+        hud2.Visible = false
+    end
+    local names = not s.boom and others(s)
+    if names then
+        hud2.Text = (hud2.Visible and (hud2.Text .. "   |   ") or "") .. "in the zone: " .. table.concat(names, ", ")
+        hud2.Color, hud2.Visible = hud2.Visible and hud2.Color or CONFIG.ColorWarn, true
+    end
+    hud.Position, hud.Visible = Vector2.new(W / 2, y), true
+    hud2.Position = Vector2.new(W / 2, y + CONFIG.TextSize + 8)
+end
+
+local running = true
+local conn
+local function stop()
+    running = false
+    pcall(menu.stop)
+    if conn then pcall(function() conn:Disconnect() end) end
+    for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
+    drawings = {}
+    if _G.__AirstrikeTrackerStop == stop then _G.__AirstrikeTrackerStop = nil end
+end
+_G.__AirstrikeTrackerStop = stop
+
+local function step()
+    if not running then return end
+    local okK, down = pcall(iskeypressed, CONFIG.UnloadKey)
+    if (okK and down) or stats.killRequested then stop() print("[Airstrike] killed") return end
+    updateProj()
+    pcall(scanMarkers)
+    pcall(scanJets)
+    pcall(scanExplosions)
+    pcall(scanDrops)
+    pcall(scanTools)
+    pcall(scanPlanes)
+    pcall(scanPrecision)
+    pcall(stepWatch)
+    pcall(stepLoot)
+    local okT, errT = pcall(trace.step)
+    if not okT and CONFIG.Debug and not trace.errLogged then trace.errLogged = true print("[Trace] error: " .. tostring(errT)) end
+    pcall(cleanup)
+    local me = myRoot()
+    -- draw every live strike; the HUD talks about the most urgent one
+    local urgent = nil
+    for i, d in ipairs(strikeDraw) do
+        local s = strikes[i]
+        local info = s and drawStrike(d, s, me)
+        if not s then hideStrikeDraw(d) end
+        if info then
+            local score = (info.inside and 0 or 1000) + info.left
+            if not urgent or score < urgent.score then info.score = score urgent = info end
+        end
+    end
+    updateHud(urgent, me)
+    pcall(drawDrops, me)
+    pcall(drawTools, me)
+    pcall(drawPlanes, me)
+    pcall(drawPrecision, me)
+    pcall(drawLoot, me)
+    pcall(trace.draw)
+    -- "X took out Airstrike" note (an airstrike warning on you always wins)
+    if toolNews.text and now() - toolNews.t < 5 and not (urgent and urgent.inside) then
+        if not hud.Visible or (urgent == nil) then
+            local vp = safe(function() return Workspace.CurrentCamera.ViewportSize end)
+            hud.Position = Vector2.new((vp and vp.X or 1920) / 2, math.floor((vp and vp.Y or 1080) * CONFIG.HudY))
+            hud.Text, hud.Color, hud.Visible = toolNews.text, CONFIG.ColorTool, true
+        end
+    end
+    -- "airdrop spotted" note under the airstrike warning (or in its place) for a few seconds
+    if dropNews.text and now() - dropNews.t < 5 and not (hud.Visible and urgent and urgent.inside) then
+        if not hud.Visible then
+            local vp = safe(function() return Workspace.CurrentCamera.ViewportSize end)
+            hud.Position = Vector2.new((vp and vp.X or 1920) / 2, math.floor((vp and vp.Y or 1080) * CONFIG.HudY))
+            hud.Text, hud.Color, hud.Visible = dropNews.text, CONFIG.ColorAirdrop, true
+        end
+    end
+    -- status panel
+    local rows = {}
+    if urgent and not urgent.s.boom then
+        rows[#rows + 1] = { string.format("%s in %.1fs (%s)", urgent.s.kind == "precision" and "PRECISION STRIKE" or "STRIKE", math.max(0, urgent.left),
+            urgent.s.kind == "precision" and (urgent.s.a10 and "A-10 seen" or "waiting for the A-10") or (urgent.s.jet and "jet seen" or urgent.s.source)),
+            urgent.inside and CONFIG.ColorDanger or CONFIG.ColorWarn }
+        rows[#rows + 1] = { urgent.inside and "you are IN the zone" or string.format("you are %d studs from the zone", math.floor(math.max(0, urgent.dist))),
+            urgent.inside and CONFIG.ColorDanger or CONFIG.ColorSafe }
+    else
+        rows[#rows + 1] = { "watching for airstrikes...", CONFIG.ColorSafe }
+    end
+    if CONFIG.Precision then
+        if prec.interceptT and now() - prec.interceptT < 30 then
+            rows[#rows + 1] = { string.format("%s (%ds ago)", prec.kind or "AIRDROP INTERCEPTED", math.floor(now() - prec.interceptT)), CONFIG.ColorPrecision }
+        elseif #prec.missiles > 0 then
+            rows[#rows + 1] = { "interception event: missile in the air", CONFIG.ColorPrecision }
+        elseif #prec.planes > 0 and not prec.planes[1].precision then
+            rows[#rows + 1] = { "interception event: A-10 inbound", CONFIG.ColorPrecision }
+        end
+    end
+    if CONFIG.ToolWatch then
+        local n, first = 0, nil
+        for nm, h in pairs(holders) do n = n + 1 first = first or (nm .. ": " .. nice(h.tool)) end
+        if n > 0 then rows[#rows + 1] = { n == 1 and ("holding: " .. first) or string.format("%d players holding strike tools (%s...)", n, first), CONFIG.ColorTool } end
+    end
+    if CONFIG.LootTrack then
+        local o = loot.opened[#loot.opened]
+        if o and now() - o.t < 15 then
+            rows[#rows + 1] = { string.format("crate OPENED %ds ago, %d studs %s", math.floor(now() - o.t),
+                me and math.floor((o.pos - me).Magnitude) or 0, me and bearingWord(o.pos, me) or ""), CONFIG.ColorDanger }
+        end
+        if #loot.crates > 0 then
+            local c = loot.crates[1]
+            rows[#rows + 1] = { string.format("crates: %d (nearest %d studs %s)", #loot.crates, me and math.floor((c.pos - me).Magnitude) or 0,
+                me and bearingWord(c.pos, me) or ""), CONFIG.ColorLoot }
+        end
+    end
+    if CONFIG.Airdrops then
+        if #drops == 0 then
+            rows[#rows + 1] = { "no airdrops right now", Color3.fromRGB(160, 160, 170) }
+        else
+            for i = 1, math.min(2, #drops) do
+                local e = drops[i]
+                rows[#rows + 1] = { string.format("airdrop %d studs %s%s", me and math.floor((e.pos - me).Magnitude) or 0,
+                    me and bearingWord(e.pos, me) or "", e.landed and "" or " (falling)"), CONFIG.ColorAirdrop }
+            end
+        end
+    end
+    if trace.active then
+        local live = 0
+        for _, l in pairs(trace.tracks) do live = live + #l end
+        rows[#rows + 1] = { string.format("TRACE %ds - %d recorded, %d live (Insert = stop)", math.floor(now() - trace.t0), trace.nTracks, live), Color3.fromRGB(230, 90, 255) }
+    end
+    rows[#rows + 1] = { string.format("strikes seen: %d%s", stats.seen, stats.lastBoom and string.format("  (last %ds ago)", math.floor(now() - stats.lastBoom)) or "") }
+    rows[#rows + 1] = { string.format("blast radius %d  -  warning ~%.1fs", CONFIG.BlastRadius, CONFIG.ArrowToBlast) }
+    rows[#rows + 1] = { "End = kill script (or the Matcha tab)", Color3.fromRGB(160, 160, 170) }
+    drawPanel(rows)
+end
+
+conn = RunService.RenderStepped:Connect(function() local ok, err = pcall(step) if not ok and CONFIG.Debug then print("[Airstrike] error: " .. tostring(err)) end end)
+pcall(menu.start)
+print("[Airstrike] air tracker running - airstrikes (~9 s warning) + airdrops. End = kill (or the \"Air Tracker\" tab in Matcha's menu).")
+print(string.format("[Airstrike] blast radius set to %d studs (a guess) - tell me if you get hit outside the red zone.", CONFIG.BlastRadius))
